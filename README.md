@@ -31,3 +31,17 @@
 
 - 支持从本地文件夹、移动存储、局域网共享和 WebDAV 曲库加载兼容的歌曲包。请使用自己制作或已获授权使用的音乐、视频和舞蹈素材。
 - 开始前请移开身边的障碍物，确保每个人伸展双臂时不会碰到他人。使用手机或手柄时建议系好腕带。
+
+## 客户端源码
+
+| 工程目录 | 客户端 | 支持系统 |
+|---|---|---|
+| [Classic](Classic/) | 经典版 | Android 4.4+ |
+| [TV](TV/) | TV 版 | Android 6+ |
+| [PAD](PAD/) | PAD 版 | Android 12+ |
+| [Controller](Controller/) | 体感端 | Android 12+ |
+| [Controller-Compat](Controller-Compat/) | 手机体感版 | Android 4.0+ |
+
+每个目录都是独立的 Android 工程。使用 JDK 17、Gradle 8.9 和 Android SDK 35，在所选工程目录中运行 `gradle assembleDebug`。安装包生成在 `app/build/outputs/apk/debug/`。支持系统按产品定位标注，部分安装包允许在更早的系统上安装。
+
+公开版不预置联机接口、密钥、网站曲库或封面。需要联机时，在游戏端的「设置 → 联机功能 → 接口设置」中填写可信服务配置。经典版的密钥仅本次运行有效。源码不含服务器、私有签名材料和旧手环服务的证书。

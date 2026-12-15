@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 经典版：基础主题用 Holo（API14+），保证 Android 4.4(API19) 不因 Material(API21) 崩溃。
+         values-v21 下同名主题改用 Material，新系统外观与主力版一致。 -->
+    <style name="DanceTVTheme" parent="@android:style/Theme.Holo.NoActionBar.Fullscreen" />
+</resources>

@@ -1,0 +1,42 @@
+plugins { id 'com.android.application' }
+
+def edition = "github"
+def fan = false
+def defaults = [:]
+android {
+    defaultConfig { buildConfigField "boolean", "PUBLIC_EDITION", (!fan).toString() }
+
+    defaultConfig {
+        if (!fan) applicationIdSuffix ".github"
+        if (!fan) versionNameSuffix "-github"
+        ["api","key"].each { field ->
+            buildConfigField "String", "PRESET_" + field.toUpperCase(), groovy.json.JsonOutput.toJson(defaults[field] ?: "")
+        }
+    }
+    // 仅用于站点直发 APK，不面向 Google Play。
+    lint { disable 'ExpiredTargetSdkVersion' }
+    buildFeatures { buildConfig true }
+    namespace 'com.isdd.dancetv'  // 保持 R 类/源码 package 不变，只改 applicationId 实现独立安装共存
+    compileSdk 35
+    defaultConfig { applicationId 'com.isdd.dancetv.classic'; minSdk 19; targetSdk 28; versionCode 1134; versionName '0.1007.2 经典版'; multiDexEnabled true }
+    // 保持与既有渠道安装包相同的签名。发布前另行核对证书指纹。
+    buildTypes {
+        release {
+            debuggable false
+            signingConfig signingConfigs.debug
+        }
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
+}
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+
+dependencies {
+    implementation 'com.squareup.okhttp3:okhttp:3.12.13'
+    implementation 'androidx.multidex:multidex:2.0.1'  // 经典版 minSdk19：<21 需 MultiDex 装载 secondary dex
+    implementation 'eu.agno3.jcifs:jcifs-ng:2.1.10'
+    // Jetpack Media3 ExoPlayer（硬件解码优先 + 软解回退）
+    def media3 = '1.4.1'
+    implementation "androidx.media3:media3-exoplayer:$media3"
+    implementation "androidx.media3:media3-datasource:$media3"
+    implementation "androidx.media3:media3-decoder:$media3"
+}

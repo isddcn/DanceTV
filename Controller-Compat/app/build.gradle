@@ -1,0 +1,29 @@
+plugins { id 'com.android.application' }
+
+android {
+    // 仅用于站点直发 APK，不面向 Google Play。
+    lint { disable 'ExpiredTargetSdkVersion' }
+    buildFeatures { buildConfig true }
+    // namespace 保持 com.isdd.dancephone：R 类/源码 package 不变，只改 applicationId 实现独立安装共存
+    namespace 'com.isdd.dancephone'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'com.isdd.dancephone.compat'
+        minSdk 14
+        targetSdk 28
+        versionCode 1018
+        versionName '0.1003.32 手机体感版'
+    }
+    // 保持与既有渠道安装包相同的签名。发布前另行核对证书指纹。
+    buildTypes {
+        release {
+            debuggable false
+            signingConfig signingConfigs.debug
+        }
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
+}
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+
+dependencies {
+}

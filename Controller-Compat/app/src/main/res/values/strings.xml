@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">舞动TV控制器</string>
+    <string name="a11y_desc">舞动TV 手柄熄屏透传：屏幕熄灭时监听手柄按键并转发给电视，实现熄屏也能用手柄操作。</string>
+</resources>
