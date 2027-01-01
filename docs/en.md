@@ -300,6 +300,8 @@ Copy complete packages to songs and refresh.
 
 TV uses DTV. Mobile reads DTV, IPK and JDTV.
 
+For TV, [convert supported local IPKs to DTV](../Converter/).
+
 #### Will any IPK work?
 
 No. Its package structure, media and motion data must be compatible.

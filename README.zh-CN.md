@@ -4,7 +4,7 @@
 
 电视、手机和平板上的开源体感舞蹈游戏。和朋友一起握着手机跟跳，或独自站到镜头前，空手挑战一首歌。
 
-[完整使用指南](docs/README.md) · [服务端部署](server/) · [多语言皮肤](skin/) · [全部版本](https://github.com/isddcn/DanceTV/releases/latest)
+[完整使用指南](docs/README.md) · [服务端部署](server/) · [多语言皮肤](skin/) · [IPK 转 DTV 工具](Converter/) · [全部版本](https://github.com/isddcn/DanceTV/releases/latest)
 
 ▶ [在 YouTube 观看英文宣传片 · 1 分钟](https://youtu.be/pPTEuQqd_JU)
 
