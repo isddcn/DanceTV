@@ -1,20 +1,37 @@
-# 舞动TV · DanceTV — 使用指南
+# DanceTV
 
-[简体中文](README.md) · [繁體中文](docs/zh-Hant.md) · [English](docs/en.md) · [日本語](docs/ja.md) · [한국어](docs/ko.md) · [Español](docs/es.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](docs/zh-Hant.md) · [日本語](docs/ja.md) · [한국어](docs/ko.md) · [Español](docs/es.md)
 
-[完整中文指南 · 19 章 / 76 个问答](docs/README.md)
+An open-source dance game for Android TVs, phones and tablets. Play with up to six motion controllers, or step in front of the camera for a hands-free solo session.
 
-[APK · TV 1.0015 / DanceTV Mobile 1.0034 / Classic 0.1007.2 / Controller Compat 0.1003.32](https://github.com/isddcn/DanceTV/releases/latest)
+[Player guide](docs/en.md) · [Host a server](server/) · [Language packs](skin/) · [All releases](https://github.com/isddcn/DanceTV/releases/latest)
 
-1. 在电视上安装 TV 版，手机或平板安装移动版。将自己的歌曲放入 songs，将主题解压到同级 skin。在文件设置中选择包含这两个目录的根目录，支持本地、SMB 和 WebDAV。
+![DanceTV](docs/media/dancetv.jpg)
 
-2. 所有歌曲都能用右手握手机或蓝牙体感手柄跟跳。带摄像头标志的曲目还支持单人摄像头体感。
+## Choose your APK
 
-3. 公开版没有预设服务器。使用排行榜和联机功能前请在联网设置中填写自建服务地址。下载 docs/index.html 后用浏览器打开完整中文指南。
+| Device | Download | Song formats |
+|---|---|---|
+| Android TV / TV Box · Android 6+ | [DanceTV TV 1.0015](https://github.com/isddcn/DanceTV/releases/download/v1.0015/DanceTV-TV-GitHub-1.0015.apk) | .dtv |
+| Phone / Tablet · Android 8+ | [DanceTV Mobile 1.0034](https://github.com/isddcn/DanceTV/releases/download/v1.0015/DanceTV-Mobile-GitHub-1.0034.apk) | .dtv · .ipk · .jdtv |
 
-[中文 HTML](docs/index.html) · [Skin × 6](skin/) · [API / Admin](server/)
+For older devices, see Classic and Controller Compat under [Releases](https://github.com/isddcn/DanceTV/releases/latest). **Songs are not included.**
 
-Android · JDK 17 · SDK 35 · Gradle 8.9
+## Play your first song
 
-    gradle -p TV assembleDebug
-    gradle -p Mobile assembleDebug
+1. **Add your music library.** Put compatible song packages you have permission to use in `songs/`. Select its parent folder in file settings. Local storage, USB, SMB and WebDAV are supported.
+2. **Choose a screen.** Play on a tablet, connect Mobile to a host on your home network, or cast from your phone to a separate display.
+3. **Pick a dancer.** Hold your phone in your right hand or use a Bluetooth motion controller. Songs with a camera icon also support solo camera play. Press Start and follow the move cues at the bottom right.
+
+Local play works without a server. To enable leaderboards, online battles or the QR web controller, [configure your own services](server/).
+
+[Read the complete guide and 76 FAQs](docs/en.md) · [中文使用指南](docs/README.md)
+
+## Build from source
+
+Use JDK 17, Android SDK 35 and Gradle 8.9. Run either command at the repository root.
+
+```sh
+gradle -p TV assembleDebug
+gradle -p Mobile assembleDebug
+```

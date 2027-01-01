@@ -1,5 +1,7 @@
 # 舞动TV 公开版使用指南
 
+[English guide](en.md) · [中文首页](../README.zh-CN.md)
+
 更新于 2027-01-02 02:34（北京时间）　·　TV 1.0015　·　DanceTV Mobile 1.0034　·　经典版 0.1007.2　·　手机体感兼容版 0.1003.32
 
 [下载安装包](https://github.com/isddcn/DanceTV/releases/latest) · [服务端部署](../server/) · [多语言皮肤](../skin/) · [下载带动画的 HTML 指南](https://raw.githubusercontent.com/isddcn/DanceTV/main/docs/index.html)
