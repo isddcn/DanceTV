@@ -1,6 +1,8 @@
 plugins { id 'com.android.application' }
 
 android {
+    sourceSets.main.java.srcDir(rootProject.file("../Shared/体感界面/src/main/java"))
+    sourceSets.main.java.srcDir(rootProject.file("../Shared/摄像头手势/src/main/java"))
     // 仅用于站点直发 APK，不面向 Google Play。
     lint { disable 'ExpiredTargetSdkVersion' }
     buildFeatures { buildConfig true }
@@ -8,10 +10,10 @@ android {
     compileSdk 35
     defaultConfig {
         applicationId 'com.isdd.dancephone'
-        minSdk 23
+        minSdk 24
         targetSdk 28
-        versionCode 1017
-        versionName '0.1003.32'
+        versionCode 1042
+        versionName '0.1003.61'
     }
     // 保持与既有渠道安装包相同的签名。发布前另行核对证书指纹。
     buildTypes {
@@ -23,6 +25,15 @@ android {
     compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
 }
 tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+tasks.named('preBuild').configure {
+    doFirst {
+        def model = file('src/main/assets/pose_landmarker_lite.task')
+        if (!model.isFile() || model.length() != 5777746L) {
+            throw new GradleException('MediaPipe pose model is missing or incomplete')
+        }
+    }
+}
 
 dependencies {
+    implementation 'com.google.mediapipe:tasks-vision:0.10.14'
 }

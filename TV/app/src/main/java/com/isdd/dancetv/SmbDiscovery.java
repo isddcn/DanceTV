@@ -96,7 +96,7 @@ final class SmbDiscovery {
         return r;
     }
 
-    private static CIFSContext context(String user, String password) {
+    static CIFSContext context(String user, String password) {
         CIFSContext base = SingletonContext.getInstance();
         if (user == null || user.trim().isEmpty()) return base;
         String domain = null, name = user.trim();

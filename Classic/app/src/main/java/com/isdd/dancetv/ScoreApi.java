@@ -44,57 +44,6 @@ public final class ScoreApi {
             conn.setRequestProperty("X-API-Key", token);
         }
     }
-    // ★证书锁定(pinning)：内置 ISRG Root X2 根，让 Android 6.0 电视(系统库无此根)也能验证 api.invalid 的 Let's Encrypt 新链。
-    //  仅对本站 API 连接生效；不影响 App 内其它 https(如 B站 api.bilibili.com)。
-    private static final String PIN_ROOT_B64 =
-            "MIIEcDCCAligAwIBAgIQbI8dxyfHEX97r4U6yYD5zTANBgkqhkiG9w0BAQsFADBPMQswCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50"
-            + "ZXJuZXQgU2VjdXJpdHkgUmVzZWFyY2ggR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBYMTAeFw0yNjA1MTMwMDAwMDBaFw0zMjA5"
-            + "MDIyMzU5NTlaME8xCzAJBgNVBAYTAlVTMSkwJwYDVQQKEyBJbnRlcm5ldCBTZWN1cml0eSBSZXNlYXJjaCBHcm91cDEVMBMGA1UE"
-            + "AxMMSVNSRyBSb290IFgyMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEzZvVn4CDCuwJSvMWSj5cz3es3mcFDR0HttwW+1qLFNvicWDE"
-            + "ukWVEYmO6gbf9yoWHKS5xcUy4APgHoIYOIvXRdgKam7mAHf7AlF9ItgKbppbd9/w+kHsOdx1ymgHDB/qo4H1MIHyMA4GA1UdDwEB"
-            + "/wQEAwIBBjAdBgNVHSUEFjAUBggrBgEFBQcDAQYIKwYBBQUHAwIwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQUfEKWrt5LSDv6"
-            + "kviejM9ti6lyN5UwHwYDVR0jBBgwFoAUebRZ5nu25eQBc4AIiMgaWPbpm24wMgYIKwYBBQUHAQEEJjAkMCIGCCsGAQUFBzAChhZo"
-            + "dHRwOi8veDEuaS5sZW5jci5vcmcvMBMGA1UdIAQMMAowCAYGZ4EMAQIBMCcGA1UdHwQgMB4wHKAaoBiGFmh0dHA6Ly94MS5jLmxl"
-            + "bmNyLm9yZy8wDQYJKoZIhvcNAQELBQADggIBAD2/e9frmMxNpCV03qUHegg+MV2wz9644YoXdqtH8RyWYcBO7xfjjGEXdU1e/o0O"
-            + "kEFiynUCOSIk/vLLo7ttz6CPAeNlWfC0XNkoGeWgK6jjXvozBaGuGH5n0UfoshMeWTuURqNN5G00sSXDTBrpp2+mgvdZQjb8K11T"
-            + "YMA25QA+YHNfbIEL0BniAhKS2gsnJjSzrdZLI+EZ7SEyqdR2rkjd1KutLDU+n3TFyxjniZVGur4YlhMP3mY/dV95IruAkkjOZier"
-            + "6hGBdEgZXXvaCz9u9iVEadsIE75pAGL8oHV5vxdARDiotRpul1IN/UZwzAbrfUFcw1HkAcYD/mlZfnQ2ieCF2MS7j3Vhv7JPDKp4"
-            + "5fmykmzYNSrumRW0upFFKDBOoF7hsOb7oLyHS+Uft6jOUfOrogj8YUx38hKb2K20r42OgsSdDdxdeYWcMS3Sb6mwJeSZEYxJ2gaX"
-            + "nDSPaKhhrNkYwljyVQyr4Nq+MEJytXNTnHqaAcrNwZlVpcJL1KBnMrMjP7eanvUwL3FYj3cF17jtboLt7gLoi4+2rWZFvn+w54jm"
-            + "d/FIuhhZcEaU/wvU6BUNMtcVquVGHp7itQeDth5j+XL3j4WJ2SABwzUl6OeYdgpIt/ITZa+pTT0mQ/r5XyA4MEAiabn7XJjvCERl"
-            + "F2dcn2wqJw+CreTkkQ2R";
-    private static volatile javax.net.ssl.SSLSocketFactory sPinSslFactory = null;
-    private static javax.net.ssl.SSLSocketFactory pinFactory() {
-        if (sPinSslFactory != null) return sPinSslFactory;
-        synchronized (ScoreApi.class) {
-            if (sPinSslFactory != null) return sPinSslFactory;
-            try {
-                byte[] der = android.util.Base64.decode(PIN_ROOT_B64, android.util.Base64.DEFAULT);
-                java.security.cert.CertificateFactory cf = java.security.cert.CertificateFactory.getInstance("X.509");
-                java.security.cert.X509Certificate ca = (java.security.cert.X509Certificate) cf.generateCertificate(new java.io.ByteArrayInputStream(der));
-                java.security.KeyStore ks = java.security.KeyStore.getInstance(java.security.KeyStore.getDefaultType());
-                ks.load(null, null);
-                ks.setCertificateEntry("isrgRootX2", ca);
-                javax.net.ssl.TrustManagerFactory tmf = javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
-                tmf.init(ks);
-                javax.net.ssl.SSLContext ctx = javax.net.ssl.SSLContext.getInstance("TLS");
-                ctx.init(null, tmf.getTrustManagers(), new java.security.SecureRandom());
-                sPinSslFactory = ctx.getSocketFactory();
-            } catch (Throwable t) { sPinSslFactory = null; }
-            return sPinSslFactory;
-        }
-    }
-    /** 对本站 https 连接启用证书锁定；http 或非本站连接原样放行。 */
-    private static void secureApiConn(java.net.HttpURLConnection conn) {
-        try {
-            if (conn instanceof javax.net.ssl.HttpsURLConnection && !BuildConfig.PUBLIC_EDITION && "api.invalid".equalsIgnoreCase(conn.getURL().getHost())) {
-                javax.net.ssl.SSLSocketFactory f = pinFactory();
-                if (f != null) ((javax.net.ssl.HttpsURLConnection) conn).setSSLSocketFactory(f);
-            }
-        } catch (Throwable ignored) {}
-    }
-
-
     /** 提交结果：ok=是否成功；message=给用户的提示；httpCode=HTTP 状态码（网络失败为 -1）。
      *  duplicate=同编号同成绩重复提交（200，服务端未新增成绩）；code=服务端错误码（409/503 等）。 */
     public static final class Result {
@@ -132,7 +81,7 @@ public final class ScoreApi {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(endpoint + "?action=submit").openConnection();
-            secureApiConn(conn);
+
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(TIMEOUT_MS);
             conn.setReadTimeout(TIMEOUT_MS);
@@ -257,7 +206,7 @@ public final class ScoreApi {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(endpoint + "?action=version_image&id=" + enc(id)).openConnection();
-            secureApiConn(conn);
+
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(TIMEOUT_MS);
             conn.setReadTimeout(TIMEOUT_MS);
@@ -377,7 +326,7 @@ public final class ScoreApi {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(endpoint + "?" + action).openConnection();
-            secureApiConn(conn);
+
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(TIMEOUT_MS);
             conn.setReadTimeout(TIMEOUT_MS);
@@ -413,7 +362,7 @@ public final class ScoreApi {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(endpoint + "?" + query).openConnection();
-            secureApiConn(conn);
+
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(TIMEOUT_MS);
             conn.setReadTimeout(TIMEOUT_MS);
@@ -442,7 +391,7 @@ public final class ScoreApi {
                 url = root + (path.startsWith("/") ? "" : "/") + path;
             }
             conn = (HttpURLConnection) new URL(url).openConnection();
-            secureApiConn(conn);
+
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(TIMEOUT_MS);
             conn.setReadTimeout(TIMEOUT_MS);
@@ -466,7 +415,7 @@ public final class ScoreApi {
             String root = new URL(new URL(endpoint), "/").toString().replaceAll("/$", "");
             String url = root + "/jdtv/covers/" + coverFile;
             conn = (HttpURLConnection) new URL(url).openConnection();
-            secureApiConn(conn);
+
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(TIMEOUT_MS);
             conn.setReadTimeout(TIMEOUT_MS);
@@ -485,7 +434,7 @@ public final class ScoreApi {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(endpoint + "?action=avatar&id=" + enc(playerId)).openConnection();
-            secureApiConn(conn);
+
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(TIMEOUT_MS);
             conn.setReadTimeout(TIMEOUT_MS);
@@ -503,11 +452,27 @@ public final class ScoreApi {
         return getObjectWithToken(query, null);
     }
 
+    static JSONObject homeFeed() throws Exception { return getObject("action=home_feed"); }
+    static byte[] homeAsset(String kind,String hash)throws Exception {
+        HttpURLConnection conn=(HttpURLConnection)new URL(endpoint+"?action=home_asset&kind="+kind+"&sha="+hash).openConnection();
+        try{
+            conn.setConnectTimeout(7000);conn.setReadTimeout(10000);
+            if(conn.getResponseCode()!=200)throw new java.io.IOException("图片下载失败");
+            try(InputStream in=conn.getInputStream();ByteArrayOutputStream out=new ByteArrayOutputStream()){
+                byte[] block=new byte[8192];int n;
+                while((n=in.read(block))!=-1){
+                    if(out.size()+n>2097152)throw new java.io.IOException("图片过大");
+                    out.write(block,0,n);
+                }
+                return out.toByteArray();
+            }
+        }finally{conn.disconnect();}
+    }
     private static JSONObject getObject(String query) throws Exception {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(endpoint + "?" + query).openConnection();
-            secureApiConn(conn);
+
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(TIMEOUT_MS);
             conn.setReadTimeout(TIMEOUT_MS);
@@ -580,7 +545,7 @@ public final class ScoreApi {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(endpoint + "?action=song_report").openConnection();
-            secureApiConn(conn);
+
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(TIMEOUT_MS);
             conn.setReadTimeout(TIMEOUT_MS);

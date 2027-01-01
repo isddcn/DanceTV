@@ -1,16 +1,12 @@
 plugins { id 'com.android.application' }
 
-def edition = "github"
-def fan = false
-def defaults = [:]
 android {
-    defaultConfig { buildConfigField "boolean", "PUBLIC_EDITION", (!fan).toString() }
-
+    defaultConfig { buildConfigField "boolean", "PUBLIC_EDITION", "true" }
     defaultConfig {
-        if (!fan) applicationIdSuffix ".github"
-        if (!fan) versionNameSuffix "-github"
+        applicationIdSuffix ".github"
+        versionNameSuffix "-github"
         ["api","key"].each { field ->
-            buildConfigField "String", "PRESET_" + field.toUpperCase(), groovy.json.JsonOutput.toJson(defaults[field] ?: "")
+            buildConfigField "String", "PRESET_" + field.toUpperCase(), groovy.json.JsonOutput.toJson("")
         }
     }
     // 仅用于站点直发 APK，不面向 Google Play。

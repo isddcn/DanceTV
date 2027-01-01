@@ -1,22 +1,21 @@
 plugins { id 'com.android.application' }
 
-def edition = "github"
-def fan = false
-def defaults = [:]
 android {
-    defaultConfig { buildConfigField "boolean", "PUBLIC_EDITION", (!fan).toString() }
-
+    // Direct distribution outside Google Play
+    lint { disable 'ExpiredTargetSdkVersion' }
+    sourceSets.main.java.srcDir(rootProject.file("../Shared/摄像头手势/src/main/java"))
+    defaultConfig { buildConfigField "boolean", "PUBLIC_EDITION", "true" }
     buildFeatures { buildConfig true }
     defaultConfig {
-        if (!fan) applicationIdSuffix ".github"
-        versionNameSuffix "-" + edition
+        applicationIdSuffix ".github"
+        versionNameSuffix "-github"
         ["api","key","relay","page"].each { field ->
-            buildConfigField "String", "PRESET_" + field.toUpperCase(), groovy.json.JsonOutput.toJson(defaults[field] ?: "")
+            buildConfigField "String", "PRESET_" + field.toUpperCase(), groovy.json.JsonOutput.toJson("")
         }
     }
     namespace 'com.isdd.dancetv'
     compileSdk 35
-    defaultConfig { applicationId 'com.isdd.dancetv'; minSdk 23; targetSdk 28; versionCode (fan ? 1134 : 1135); versionName '1.0009' }
+    defaultConfig { applicationId 'com.isdd.dancetv'; minSdk 23; targetSdk 28; versionCode 1147; versionName '1.0015' }
     // 保持与既有渠道安装包相同的签名。发布前另行核对证书指纹。
     buildTypes {
         release {

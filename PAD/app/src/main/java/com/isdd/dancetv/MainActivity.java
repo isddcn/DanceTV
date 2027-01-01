@@ -1,5 +1,13 @@
 package com.isdd.dancetv;
 
+import com.isdd.dtv.camera.CameraPointerGestures;
+import com.isdd.dtv.camera.CameraPoseFigure;
+import com.isdd.dtv.camera.CameraPoseDots;
+import com.isdd.dtv.controller.PoseAvatarView;
+import android.graphics.drawable.GradientDrawable;
+import com.isdd.dtv.camera.LocalCameraPose;
+import android.widget.AbsListView;
+
 import android.app.Activity;
 import android.Manifest;
 import android.content.pm.PackageManager;
@@ -98,12 +106,14 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
+import android.view.InputDevice;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import jcifs.CIFSContext;
 import jcifs.context.SingletonContext;
@@ -121,24 +131,42 @@ public final class MainActivity extends Activity {
 
     /* ============ 1920x1080 基准等比缩放：dp/sp 随分辨率一起缩放 ============ */
     private Resources mScaledRes;
+    private Resources castScaledRes;
+    private boolean buildingCastCenter;
+    private boolean portraitControls;
+    private PhoneCastPanel phoneCastPanel;
+    private void setControlOrientation(boolean phone){
+        portraitControls=phone;
+        setRequestedOrientation(phone ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+    }
     @Override public Resources getResources() {
-        Resources r = mScaledRes;
+        Resources r = castPresentation != null && !castSettingsOpen && !buildingCastCenter && castScaledRes != null
+                ? castScaledRes : portraitControls ? null : mScaledRes;
         return r != null ? r : super.getResources();
     }
     /** 以 1920x1080(16:9) 为设计基准；基准密度固定 2.0，与设备原始 density 无关，保证任意分辨率下文字/控件占屏比例一致。 */
     private static final float DESIGN_DENSITY = 2.0f;
     private void applyResolutionScale() {
         try {
+            mScaledRes = scaledResources(getWindowManager().getDefaultDisplay(), false);
+            if (castPresentation != null) castScaledRes = scaledResources(castPresentation.getDisplay(), true);
+        } catch (RuntimeException failure) {
+            Log.w(TAG, "Unable to scale display", failure);
+        }
+    }
+
+    private Resources scaledResources(android.view.Display display, boolean letterbox) {
             Resources base = super.getResources();
             DisplayMetrics raw = new DisplayMetrics();
-            getWindowManager().getDefaultDisplay().getRealMetrics(raw);
-            if (raw.widthPixels <= 0 || raw.heightPixels <= 0) return;
+            display.getRealMetrics(raw);
+            if (raw.widthPixels <= 0 || raw.heightPixels <= 0) return null;
             int stageW = Math.min(raw.widthPixels, Math.round(raw.heightPixels * 16f / 9f));
             float scale = stageW / 1920f;
             // 关键：基准密度取固定常量，不乘设备 raw.density。
             // 否则模拟器(240dpi=1.5)算出 1.0、电视(320dpi=2.0)算出 2.0，同一 sp 的字占屏比差 25%。
             float d = DESIGN_DENSITY * scale;
-            if (d <= 0.1f) return;
+            if (d <= 0.1f) return null;
             DisplayMetrics dm = new DisplayMetrics();
             dm.setTo(base.getDisplayMetrics());
             dm.density = d;
@@ -147,10 +175,11 @@ public final class MainActivity extends Activity {
             Configuration cfg = new Configuration(base.getConfiguration());
             cfg.densityDpi = dm.densityDpi;
             cfg.fontScale = 1.0f;
-            mScaledRes = new Resources(base.getAssets(), dm, cfg);
-            Log.d("DanceTV", "分辨率适配 " + raw.widthPixels + "x" + raw.heightPixels
-                    + " 基准宽=" + stageW + " density=" + d);
-        } catch (Throwable t) { Log.e("DanceTV", "applyResolutionScale", t); }
+            if (letterbox) {
+                dm.widthPixels = stageW;
+                dm.heightPixels = stageW * 9 / 16;
+            }
+            return new Resources(base.getAssets(), dm, cfg);
     }
 
     /** 沉浸式全屏：隐藏状态栏/导航栏，避免模拟器顶部出现系统任务栏。 */
@@ -245,6 +274,32 @@ public final class MainActivity extends Activity {
     private boolean bgmStarting; // 后台正在准备 BGM，避免重复提交
     private boolean bgmPausedByPlayback; // 播放歌曲时暂停，返回后恢复（保留进度）
     private boolean bgmPlayingOnPause;   // 播放页暂停遮罩期间：BGM 以 30% 音量播放
+    private TextView songLoadPercent;
+    private int songLoadStage;
+    private void reportSongLoad(int token,int percent){
+        ui.post(()->{
+            if(generation!=token||songLoadStage==100)return;
+            songLoadStage=Math.max(songLoadStage,percent);
+            if(songLoadPercent!=null)songLoadPercent.setText(tr("正在载入")+" "+songLoadStage+"%");
+        });
+    }
+    private void mountSongLoadProgress(FrameLayout host){
+        if(host==null)return;
+        if(songLoadPercent==null){
+            songLoadPercent=new TextView(this);
+            songLoadPercent.setTextColor(Color.WHITE);songLoadPercent.setTextSize(18);
+            songLoadPercent.setShadowLayer(dp(3),1,1,0xcc000000);
+        }
+        if(songLoadPercent.getParent() instanceof ViewGroup)((ViewGroup)songLoadPercent.getParent()).removeView(songLoadPercent);
+        FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.RIGHT);
+        lp.rightMargin=dp(28);lp.bottomMargin=dp(24);
+        songLoadPercent.setText(tr("正在载入")+" "+songLoadStage+"%");
+        host.addView(songLoadPercent,lp);
+    }
+    private void removeSongLoadProgress(){
+        if(songLoadPercent!=null&&songLoadPercent.getParent() instanceof ViewGroup)((ViewGroup)songLoadPercent.getParent()).removeView(songLoadPercent);
+        songLoadPercent=null;
+    }
     private boolean songLoading;         // 正在显示歌曲准备页：BGM 必须保持静音，onResume 也不能恢复
     private final Handler bgmFadeHandler = new Handler(Looper.getMainLooper());
     private Runnable bgmFadeTask;         // 当前 BGM 淡入/淡出任务，切换时先取消
@@ -266,7 +321,44 @@ public final class MainActivity extends Activity {
     private MotionServer.FrameCb motionCb;        // 原生8898与网页8899共用的收帧回调
     private WebMotionServer webMotionServer;
     private WebRelayClient webRelayClient;        // 网页体感云中继客户端（跨网，首页显示配对码）
-    private TextView homeRelayCodeView;          // 首页「畅快连：配对码」      // 网页体感服务（HTTP页面 + WebSocket 8899）
+    /** 配对码与右下领舞者共用水平中心，底边跟随封面带顶边。 */
+    private final class RelayLabel extends View {
+        private final Paint ink=new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint qrPaint=new Paint();
+        private final RectF target=new RectF();
+        private Bitmap qr;
+        private String lastUrl="";
+        private long start;
+        RelayLabel(){super(MainActivity.this);ink.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);ink.setTextAlign(Paint.Align.RIGHT);ink.setStrokeJoin(Paint.Join.ROUND);}
+        @Override protected void onDraw(Canvas c){
+            String code=Online.ready()&&webRelayClient!=null&&webRelayClient.isConnected()?webRelayClient.getCode():null;
+            if(code==null||!code.matches("[0-9]{6}")){lastUrl="";qr=null;postInvalidateDelayed(500);return;}
+            String url=android.net.Uri.parse(Online.page).buildUpon().appendQueryParameter("code",code).build().toString();
+            long now=android.os.SystemClock.uptimeMillis();
+            if(!url.equals(lastUrl)){
+                lastUrl=url;start=now;
+                try{qr=qrBitmap(QrEncoder.encode(url),6);}catch(Exception e){qr=null;}
+            }
+            if(qr==null)return;
+            float size=getHeight(),left=getWidth()-size;
+            target.set(left,0,getWidth(),size);
+            android.graphics.Path path=new android.graphics.Path();path.addRoundRect(target,size*.12f,size*.12f,android.graphics.Path.Direction.CW);
+            c.save();c.clipPath(path);qrPaint.setAlpha(Math.round(255*Math.min(1f,(now-start)/1000f)));c.drawBitmap(qr,null,target,qrPaint);c.restore();
+            long phase=(now-start)%9200;
+            boolean scan=phase<3600;
+            long elapsed=scan?phase:phase-3600,duration=scan?3600:5600;
+            float alpha=Math.min(1f,Math.min(elapsed/300f,(duration-elapsed)/300f));
+            String content=scan?tr("扫码即连")+" →":tr("畅快连")+"： "+code;
+            ink.setTextSize(dp(22));float available=left-dp(18);
+            if(available<=0)return;
+            if(ink.measureText(content)>available)ink.setTextSize(ink.getTextSize()*available/ink.measureText(content));
+            float x=left-dp(9),y=size-ink.descent()-dp(2);
+            ink.setStyle(Paint.Style.STROKE);ink.setStrokeWidth(dp(5));ink.setColor(Color.BLACK);ink.setAlpha(Math.round(128*alpha));c.drawText(content,x,y,ink);
+            ink.setStyle(Paint.Style.FILL);ink.setColor(Color.WHITE);ink.setAlpha(Math.round(255*alpha));c.drawText(content,x,y,ink);
+            postInvalidateDelayed(alpha<1?32:150);
+        }
+    }
+    private RelayLabel homeRelayCodeView;          // 首页「畅快连：配对码」      // 网页体感服务（HTTP页面 + WebSocket 8899）
     // ===== ★PAD版：本机蓝牙直连（手柄陀螺仪体感 + BLE心率），无需手机桥 =====
     private BleHeartRate bleHr;                 // 本机 BLE 心率接收器（标准 0x180D）
     private TextView padBtStatusView;           // 本机体感设置页状态文本
@@ -329,12 +421,30 @@ public final class MainActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int req, String[] perms, int[] grants) {
         super.onRequestPermissionsResult(req, perms, grants);
+        if (req == CAST_MIC_PERMISSION) {
+            castMicRequested=false;
+            if(grants.length>0 && checkSelfPermission(Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED
+                    && (!hasCastLens()||checkSelfPermission(Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED)){
+                requestCastCalibration(true);
+            }else{
+                castNeedsCalibration=false;
+                castMeasurementStatus="请允许校准所需的麦克风和摄像头权限";
+                refreshCastStatus();
+                Toast.makeText(this,tr(castMeasurementStatus),Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        if(req==LOCAL_CAMERA_PERMISSION){
+            if(grants.length>0&&grants[0]==PackageManager.PERMISSION_GRANTED)startLocalCamera();
+            else Toast.makeText(this,tr("请允许使用摄像头"),Toast.LENGTH_SHORT).show();
+            return;
+        }
         if (req == REQ_BT) {
             Runnable next = pendingAfterBtPermission;
             pendingAfterBtPermission = null;
-            boolean ok = grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED;
+            boolean ok = hasBtPermission();
             if (ok) { if (next != null) next.run(); }
-            else Toast.makeText(this, "未获得蓝牙权限，无法扫描手柄", Toast.LENGTH_LONG).show();
+            else Toast.makeText(this, tr("未获得蓝牙权限，无法扫描手柄"), Toast.LENGTH_LONG).show();
             return;
         }
         if (req != REQ_STORAGE) return;
@@ -344,7 +454,7 @@ public final class MainActivity extends Activity {
         if (ok) {
             if (next != null) next.run();
         } else {
-            Toast.makeText(this, "未获得存储权限，无法读取本地文件夹", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, tr("未获得存储权限，无法读取本地文件夹"), Toast.LENGTH_LONG).show();
             if (next != null) settings(false);
         }
     }
@@ -355,43 +465,54 @@ public final class MainActivity extends Activity {
     private static final String KEY_WEBDAV = "webdav_cfg";  // url|user|pass
     private WebDavSource.Config webdavCfg;                // 当前连接的 WebDAV 配置
     private void saveLocalSource(String path) {
-        getSharedPreferences(PREF_SOURCE, 0).edit().putString(KEY_LOCAL_PATH, path).apply();
+        getSharedPreferences(PREF_SOURCE, 0).edit().putString(KEY_LOCAL_PATH, path).putString("active","local").apply();
     }
     private String loadLocalSource() {
         return getSharedPreferences(PREF_SOURCE, 0).getString(KEY_LOCAL_PATH, null);
     }
-    private void clearLocalSource() {
-        getSharedPreferences(PREF_SOURCE, 0).edit().remove(KEY_LOCAL_PATH).apply();
+    private void selectSmb(){
+        getSharedPreferences(PREF_SOURCE,0).edit().putString("active","smb").apply();
+        webdavCfg=null;
     }
-    /** WebDAV 配置持久化：url|user|pass（密码明文存本地私有目录，与 SMB 凭据同级信任模型）。 */
-    private void saveWebDav(String url, String user, String pass) {
-        String v = url + "|" + (user == null ? "" : user.replace("|", "")) + "|" + (pass == null ? "" : pass.replace("|", ""));
-        getSharedPreferences(PREF_SOURCE, 0).edit().putString(KEY_WEBDAV, v).apply();
-        webdavCfg = new WebDavSource.Config(url, user, pass, getCacheDir());
+    private boolean useSource(String source){
+        return source.equals(getSharedPreferences(PREF_SOURCE,0).getString("active",source));
     }
-    private String[] loadWebDav() {
-        String v = getSharedPreferences(PREF_SOURCE, 0).getString(KEY_WEBDAV, null);
-        if (v == null || v.isEmpty()) return null;
-        String[] p = v.split("\\|", -1);
-        if (p.length < 3) return null;
-        return new String[]{p[0], p[1], p[2]};
+    private void saveWebDav(String url,String user,String pass)throws Exception {
+        android.content.SharedPreferences.Editor e=getSharedPreferences(PREF_SOURCE,0).edit();
+        if(android.os.Build.VERSION.SDK_INT>=23){
+            ShareConfig.saveNamed(this,"dav_auth",url,user,pass);
+            e.remove(KEY_WEBDAV);
+        }else{
+            org.json.JSONArray tuple=new org.json.JSONArray();tuple.put(url);tuple.put(user);tuple.put(pass);
+            e.putString(KEY_WEBDAV,tuple.toString());
+        }
+        e.putString("active","dav").apply();
     }
-    private void clearWebDav() {
-        getSharedPreferences(PREF_SOURCE, 0).edit().remove(KEY_WEBDAV).apply();
-        webdavCfg = null;
+    private String[] loadWebDav(){
+        if(android.os.Build.VERSION.SDK_INT>=23)try{
+            String[] saved=ShareConfig.loadNamed(this,"dav_auth");
+            if(saved!=null)return saved;
+        }catch(Exception ignored){}
+        String old=getSharedPreferences(PREF_SOURCE,0).getString(KEY_WEBDAV,"");
+        if(old.startsWith("["))try{
+            org.json.JSONArray a=new org.json.JSONArray(old);
+            return new String[]{a.getString(0),a.getString(1),a.getString(2)};
+        }catch(Exception ignored){return null;}
+        String[] parts=old.split("\\|",3);
+        return parts.length==3?parts:null;
     }
     private WebDavSource.Config webdav() {
         if (webdavCfg != null) return webdavCfg;
         String[] c = loadWebDav();
         if (c == null) return null;
-        webdavCfg = new WebDavSource.Config(c[0], c[1], c[2], getCacheDir());
+        webdavCfg = davConfig(c[0], c[1], c[2], getCacheDir());
         return webdavCfg;
     }
     private boolean isWebDavRef(SongRef r) { return r != null && r.webdavUrl != null; }
 
     /** 当前曲库来源的一行描述：存储方式 + 位置，用于“游戏文件设置”页顶部显示。 */
     private String currentSourceLine() {
-        String local = loadLocalSource();
+        String local = useSource("local") ? loadLocalSource():null;
         if (local != null && local.startsWith("file://")) {
             String p = local.substring(7);
             String kind = p.toLowerCase(Locale.ROOT).contains("emulated") ? "本地文件夹（内部存储）" : "移动存储（USB / SD 卡）";
@@ -399,14 +520,14 @@ public final class MainActivity extends Activity {
         }
         try {
             String[] c = ShareConfig.load(this);
-            if (c != null && c[0] != null && c[0].startsWith("smb://") && !c[0].isEmpty()) {
+            if (useSource("smb") && c != null && c[0] != null && c[0].startsWith("smb://") && !c[0].isEmpty()) {
                 return "当前来源：局域网共享（NAS）　位置：" + c[0]
                         + (c[2] != null && !c[2].isEmpty() ? "　已保存密码" : "　未保存密码");
             }
         } catch (Exception ignored) {}
         String[] wd = null;
         try { wd = loadWebDav(); } catch (Exception ignored) {}
-        if (wd != null && wd[0] != null && !wd[0].isEmpty())
+        if (useSource("dav") && wd != null && wd[0] != null && !wd[0].isEmpty())
             return "当前来源：网络云盘（WebDAV）　位置：" + wd[0];
         return "当前来源：尚未设置";
     }
@@ -452,6 +573,9 @@ public final class MainActivity extends Activity {
     private final Runnable introAlignTick = new Runnable() {
         public void run() {
             if (!active || playPaused || songStarted || exoPlayer == null || introPlayer == null) return;
+            if(exoPlayer.getCurrentPosition()<introDelayMs+Math.max(0,castRoundSyncMs)){
+                ui.postDelayed(this,16);return;
+            }
             if (!introPlayer.isPlaying()) {
                 Log.i(TAG, "INTRO START at video pos=" + exoPlayer.getCurrentPosition() + "ms (after seek)");
                 introPlayer.start();
@@ -462,7 +586,8 @@ public final class MainActivity extends Activity {
         public void run() {
             if (!active || playPaused || songStarted || exoPlayer == null || audio == null) return;
             long videoPos = exoPlayer.getCurrentPosition();
-            if (videoPos >= videoOffsetMs) {
+            if(castVideoReleaseAt>0)videoPos-=Math.max(0,castVideoReleaseAt-SystemClock.uptimeMillis());
+            if (videoPos >= videoOffsetMs+castRoundSyncMs) {
                 Log.i(TAG, "MUSIC START at video pos=" + videoPos + "ms (target=" + videoOffsetMs + "ms)");
                 beginSong();
             } else {
@@ -515,10 +640,11 @@ public final class MainActivity extends Activity {
     // 动作图缓存：解码后已降采样到 256 宽（约128KB/张），一首歌几十种姿势。
     // 上限 64 足够覆盖视野内动作，避免像原来 128 张那样占用过多内存。
     private final LinkedHashMap<String, Bitmap> images = new LinkedHashMap<String, Bitmap>(64, 0.75f, true) {
-        protected boolean removeEldestEntry(Map.Entry<String, Bitmap> e) {
-            boolean over = size() > 64;
-            if (over && e.getValue() != null && !e.getValue().isRecycled()) e.getValue().recycle();
-            return over;
+        @Override protected boolean removeEldestEntry(Map.Entry<String, Bitmap> entry) {
+            if (size() <= 64) return false;
+            Bitmap bitmap = entry.getValue();
+            if (!bitmap.isRecycled()) bitmap.recycle();
+            return true;
         }
     };
     // ★封面缓存上限(2026-12-06 OOM 修复)：只保留最近滚入视野的 N 张歌曲封面，滚出视野最久的优先淘汰。
@@ -557,8 +683,9 @@ public final class MainActivity extends Activity {
     // 避开封面文字尚未消失时动作图抢先出现的问题；判定/计分/显示统一按音频时间轴过滤。
     // 这是本次唯一保留的改动。
     private static final long SONG_INTRO_SKIP_MS = 5000L;
+    private Map<String, byte[]> prefetchedPictos = Collections.emptyMap();
+    private volatile boolean videoBufferingPausedAudio;
     private float pictoAspect; // 动作图最大宽高比，用于统一槽宽，避免各图宽窄不同导致间距忽大忽小
-    private int pictoRawH;     // 固定基准：pictogram 原始纹理高度（裁剪前画布统一），不随加载顺序变化
 
     private String[] cachedCreds;
     private int scanGeneration;
@@ -573,6 +700,67 @@ public final class MainActivity extends Activity {
     private boolean inListDetail;          // 列表页二级：正在看某个版本的歌曲
     private boolean inFavorites;           // 当前是否在收藏页
     private String fullLabel;              // 完整曲库页标签（收藏页不覆盖）
+    // Android can clear GridView selection when the controller window enters touch mode.
+    // Keep the presentation cursor local to the current adapter and page.
+    private final class CastSongGrid extends GridView {
+        String pageKey;
+        int cursor=-1;
+        boolean navigated;
+        CastSongGrid(){super(MainActivity.this);}
+        @Override public void setSelection(int position){
+            if(position>=0 && position<getCount())cursor=position;
+            super.setSelection(position);
+        }
+        private void paintCursor(){
+            if(this!=songGridView||!isFocused()||cursor<0)return;
+            for(int i=0;i<getChildCount();i++){
+                View card=getChildAt(i);
+                boolean selected=getFirstVisiblePosition()+i==cursor;
+                if(card.isSelected()!=selected)card.setSelected(selected);
+            }
+        }
+        @Override protected void layoutChildren(){
+            super.layoutChildren();
+            paintCursor();
+        }
+        @Override public void onWindowFocusChanged(boolean focused){
+            super.onWindowFocusChanged(focused);
+            if(focused)post(this::paintCursor);
+        }
+        @Override protected void onFocusChanged(boolean focused,int direction,android.graphics.Rect old){
+            super.onFocusChanged(focused,direction,old);
+            if(focused && cursor>=0){super.setSelection(cursor);post(this::paintCursor);}
+        }
+        boolean move(int key){
+            if(!isAttachedToWindow()||!isShown()||getCount()==0||inGameDialog||castSettingsOpen)return false;
+            if(!isFocused() && playerFocus()!=null)return false;
+            int i=Math.max(0,Math.min(cursor,getCount()-1)), next=i;
+            switch(key){
+                case KeyEvent.KEYCODE_DPAD_LEFT:
+                    if(i%4==0)return false;
+                    next--;break;
+                case KeyEvent.KEYCODE_DPAD_RIGHT:if(i%4<3)next++;break;
+                case KeyEvent.KEYCODE_DPAD_UP:next-=4;break;
+                case KeyEvent.KEYCODE_DPAD_DOWN:next+=4;break;
+                case KeyEvent.KEYCODE_DPAD_CENTER:case KeyEvent.KEYCODE_ENTER:
+                    View child=getChildAt(i-getFirstVisiblePosition());
+                    if(child!=null&&getAdapter().isEnabled(i))performItemClick(child,i,getItemIdAtPosition(i));
+                    return true;
+                default:return false;
+            }
+            navigated=true;
+            if(isInTouchMode())requestFocusFromTouch();
+            if(!isFocused())requestFocus();
+            if(next<0||next>=getCount()||!getAdapter().isEnabled(next))next=i;
+            setSelection(next);
+            if(next!=i){
+                lastPositions.put(pageKey,next);
+                refreshSongSortTitle(next);
+            }
+            paintCursor();
+            return true;
+        }
+    }
     private GridView songGridView;         // 歌曲/收藏页主列表，用于长按确认识别高亮歌曲
     private String playReturnListKey;      // 播放来源：列表二级的版本 key（返回时回到该版本歌曲页）
     private ArrayList<Song> playReturnListGroup; // 播放来源：列表二级的版本歌曲分组
@@ -589,7 +777,10 @@ public final class MainActivity extends Activity {
     // 0=按版本 1=按名称(A-Z/拼音) 2=按难度(低→高) 3=按舞者人数(少→多) 4=随机。默认按版本，存设置重进保持。
     private static final String PREF_SONG_SORT = "songsort";
     private static final String KEY_SORT_MODE = "mode";
-    private int songSortMode() { return getSharedPreferences(PREF_SONG_SORT, 0).getInt(KEY_SORT_MODE, 0); }
+    private int songSortMode() {
+        int mode=getSharedPreferences(PREF_SONG_SORT,0).getInt(KEY_SORT_MODE,0);
+        return cameraSessionToken!=0&&mode==2?3:mode;
+    }
     private void saveSongSortMode(int m) { getSharedPreferences(PREF_SONG_SORT, 0).edit().putInt(KEY_SORT_MODE, m).apply(); }
     private int appliedSortMode = -1;      // currentSongs 当前已应用的排序模式：变了必须强制重建，绕开 reuse
     // ★功能键3：只反转「主排序方向」，分组内顺序不变；随机模式下=重新洗牌。0=正向 1=降序，存设置重进保持。
@@ -604,7 +795,7 @@ public final class MainActivity extends Activity {
         return !active && !inSelectScreen && !atHome && !inList && !inSearch && inFavorites
                 && songGridView != null && songGridView.getParent() != null;
     }
-    private static final String[] SORT_MODE_NAMES = {"按版本排序", "按名称排序", "按难度排序", "按舞者人数排序", "随机排序", "按运动强度排序"};
+    private static final String[] SORT_MODE_NAMES = {"按版本排序", "按名称排序", "按摄像头支持排序", "按舞者人数排序", "随机排序", "按运动强度排序"};
     /** ★12-12定稿：运动强度四档 sweat=0/1/2/3 → 舒缓/适中/激烈/极限；封面电池格数=等级+1。 */
     private static final String[] SWEAT_LABELS = {"舒缓", "适中", "激烈", "极限"};
     private TextView songSortTitleView;    // 歌曲页左上角排序标题（随滚动更新分段名）
@@ -613,11 +804,7 @@ public final class MainActivity extends Activity {
     private int songCountBase = -1;        // 导入进行前的歌曲数（用于完成后算新总数）
 
     /** 0.1007 自由导入进度回调（后台扫描线程 → UI）。 */
-    private interface ExtraScanProgress {
-        void onBegin(int total);       // 发现 total 个新文件，开始导入
-        void onImport(int cur, int total, String name); // 正在导入第 cur 个
-        void onDone(int added);        // 导入完成
-    }
+
     private static final String SORT_HINT = "[功能键1] 切换排序  [功能键2] 下一分组  [功能键3] 反向排序";
     private static final String FAV_SORT_HINT = "[功能键1] 切换收藏顺序";
     private ArrayList<Song> songSortVisible; // 当前歌曲页 adapter 显示的那份数组（排序/标题都基于它）
@@ -755,6 +942,7 @@ public final class MainActivity extends Activity {
     // 角标图标缓存：版本 logo / 难度 vX / 人数 pX，按相对路径复用同一 Bitmap
     private final HashMap<String, Bitmap> iconCache = new HashMap<>();
     private final HashSet<String> iconLoading = new HashSet<>();
+    private final HashMap<String,Long> iconRetry=new HashMap<>();
     // 玩家档案头像缓存：key 为 avatar 字符串（data URI 或皮肤相对路径），随卡库下发即时刷新。
     private final HashMap<String, Bitmap> avatarCache = new HashMap<>();
     private BaseAdapter versionAdapter; // 列表一级版本入口适配器（图标加载后刷新）
@@ -921,7 +1109,6 @@ public final class MainActivity extends Activity {
     }
 
     private static final int PICK_FOLDER = 1;
-    private static final int PICK_SKIN_ZIP = 7;  // 0.1007 导入 ZIP 皮肤
     private static final String[] COVER_SUFFIXES = {"_cover_generic.tga.ckd", "_cover_online.tga.ckd"};
 
     static final class SongRef {
@@ -972,10 +1159,15 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private static final java.util.regex.Pattern BATTLE_SUFFIX=java.util.regex.Pattern.compile(
+            "(?i)bat(?:_c)?(?:_(?:720|1080)p?)?(?:[.](?:dtv|ipk|jdtv))?$");
+    private static boolean battleSong(String key){
+        return key!=null&&BATTLE_SUFFIX.matcher(key.trim()).find();
+    }
     private static boolean isPackage(String name) {
-        if (name == null) return false;
+        if (name == null || battleSong(name)) return false;
         String n = name.toLowerCase(Locale.ROOT);
-        return n.endsWith(".ipk") || n.endsWith(".jdtv");
+        return n.endsWith(".ipk") || n.endsWith(".dtv") || n.endsWith(".jdtv");
     }
 
     /** 判断路径是否命中 skin/任意主题名/bgm.mp3 或 skin/bgm.mp3（大小写不敏感，兼容反斜杠）。 */
@@ -1040,7 +1232,9 @@ public final class MainActivity extends Activity {
         boolean diffUnknown; // 索引里 difficulty 为空/无效 → 灰球?
         int sweat;       // 运动强度 0-3（封面右上角电池 vX 图标用）
         boolean sweatUnknown; // 索引里 sweat 为空/无效 → vx 图标
-        Bitmap cover;
+        volatile Bitmap cover;
+        final int coverColor=CARD_PALETTE[new java.util.Random().nextInt(CARD_PALETTE.length)];
+        long fadeStart=-1,retryCoverAfter;
         boolean loaded;
         boolean coverLoading; // 是否已提交加载任务（防止 getView 重复提交）
         boolean placeholder;  // 分组换行占位：不显示/不可点/不聚焦，仅把下一组顶到新行行首
@@ -1061,8 +1255,19 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle b) {
         super.onCreate(b);
+        registerCastDisplays();
+        if (b != null) {
+            castRestoreDisplayId = b.getInt("cast_display_id", -1);
+            phoneHomeOpen = b.getBoolean("phone_home_open");
+        }
+        cameraDotsInGame=getSharedPreferences("local_camera",0).getBoolean("game_dots",false);
+        PoseAvatarView.initializePadStyle(this,getSharedPreferences("local_camera",0).getBoolean("fixed_dots",false));
+        cameraAvatarPreset=new PoseAvatarView(this);
+        cameraAvatarPreset.useTransparentBackground();
+        getSharedPreferences("camera_avatar",MODE_PRIVATE).registerOnSharedPreferenceChangeListener(hudStyleChanged);
         Online.init(this);
         ui.post(relayPolicy);
+        homeFeed=new HomeFeed(this);
         sAppContext = getApplicationContext(); // ★0.1007：静态Pref访问(上报/暂存)
         ScoreApi.setAppVersion(APP_VERSION + " " + APP_BUILD_DATE); // ★所有请求带版本头，后台活跃统计显示真实版本
         applyFullscreen();             // 沉浸式全屏：隐藏系统状态栏/导航栏
@@ -1100,11 +1305,11 @@ public final class MainActivity extends Activity {
                     saveLocalSource(result[0]);
                     try { ShareConfig.save(MainActivity.this, "", "", ""); } catch (Exception ignored) {}
                 }
-                String localPath = loadLocalSource();
+                String localPath = useSource("local") ? loadLocalSource():null;
                 if (localPath != null && !localPath.isEmpty()) {
                     cachedCreds = new String[]{localPath, "", ""};
                     connect(localPath, "", "", true);
-                } else if (result != null && result[0] != null && result[0].startsWith("smb://")
+                } else if (useSource("smb") && result != null && result[0] != null && result[0].startsWith("smb://")
                         && !result[0].isEmpty()) {
                     cachedCreds = result;
                     connect(result[0], result[1], result[2], true);
@@ -1113,12 +1318,15 @@ public final class MainActivity extends Activity {
                     // 否则会被误判为「首次使用」重新弹来源设置，每次进游戏都要重设读取方式。
                     String[] wd = null;
                     try { wd = loadWebDav(); } catch (Exception ignored) {}
-                    if (wd != null && wd[0] != null && !wd[0].isEmpty()) {
+                    if (useSource("dav") && wd != null && wd[0] != null && !wd[0].isEmpty()) {
                         cachedCreds = wd;
                         connectWebDav(wd[0], wd[1], wd[2], true);
                     } else {
                         cachedCreds = result;
-                        discover("", "", true);
+                        if (phoneNeedsExternalDisplay()) {
+                            startupHomePending = false;
+                            preferredHome();
+                        } else discover("", "", true);
                     }
                 }
             });
@@ -1140,7 +1348,7 @@ public final class MainActivity extends Activity {
     /** 上次崩溃后的轻提示：不强制，用户可选去看日志或忽略。 */
     private void showCrashNotice(String name) {
         try {
-            gameDialog("检测到上次异常退出",
+            gameDialog(tr("检测到上次异常退出"),
                     "已保存崩溃日志：" + name + "\n可在 设置 → 崩溃日志 扫码查看并复制。", null,
                     new String[]{"查看日志", "忽略"},
                     new Runnable[]{ () -> crashLogScreen(), () -> CrashReporter.clearLastCrash(this) });
@@ -1176,7 +1384,7 @@ public final class MainActivity extends Activity {
     private void roomCreateFlow() {
         PlayerCard me = roomIdentityCard();
         if (me == null) {
-            Toast.makeText(this, "请先到玩家档案建立一张人物卡", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, tr("请先到玩家档案建立一张人物卡"), Toast.LENGTH_LONG).show();
             return;
         }
         roomMyPid = me.id;
@@ -1184,13 +1392,13 @@ public final class MainActivity extends Activity {
         String ip = SongAdminServer.localIp(this);
         int port = roomShare != null ? roomShare.getPort() : 0;
         roomClient.createRoom(me.name, me.id, roomMySongIds(), ip, port);
-        Toast.makeText(this, "正在创建房间…", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, tr("正在创建房间…"), Toast.LENGTH_SHORT).show();
     }
 
     private void roomJoinFlow(String code) {
         PlayerCard me = roomIdentityCard();
         if (me == null) {
-            Toast.makeText(this, "请先到玩家档案建立一张人物卡", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, tr("请先到玩家档案建立一张人物卡"), Toast.LENGTH_LONG).show();
             return;
         }
         roomMyPid = me.id;
@@ -1198,16 +1406,16 @@ public final class MainActivity extends Activity {
         String ip = SongAdminServer.localIp(this);
         int port = roomShare != null ? roomShare.getPort() : 0;
         roomClient.joinRoom(code, me.name, me.id, roomMySongIds(), ip, port);
-        Toast.makeText(this, "正在加入房间…", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, tr("正在加入房间…"), Toast.LENGTH_SHORT).show();
     }
 
     /** REXIT：房主=解散房间，玩家=退房。 */
     private void roomExitFlow() {
         if (roomClient == null || !roomClient.isInRoom()) {
-            Toast.makeText(this, "当前不在房间中", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("当前不在房间中"), Toast.LENGTH_SHORT).show();
             return;
         }
-        gameConfirm(roomClient.isHost ? "解散房间" : "退出房间",
+        gameConfirm(roomClient.isHost ? tr("解散房间") : tr("退出房间"),
                 roomClient.isHost ? "确定解散房间？所有玩家都会被移出。" : "确定退出房间？",
                 () -> {
                     // ★12-12 21:16：退房/解散必须隐藏房间面板 + 回歌单。旧版只 detach，
@@ -1406,7 +1614,8 @@ public final class MainActivity extends Activity {
         //   setContentView(fl) 会 removeAllViews 把面板清掉（建房回调 showRoomCodePill 后紧接 roomEnterSongs
         //   切歌曲页 → 面板消失）。改挂 Window 的 DecorView 根：setContentView 只换内部 content 子view，
         //   碰不到根上的面板；且 DecorView 根是最上层，面板天然盖在所有页面与游戏画面之上（用户要求"游戏最上方"）。
-        android.view.ViewGroup decor = (android.view.ViewGroup) getWindow().getDecorView();
+        android.view.ViewGroup decor = castPresentation == null
+                ? (android.view.ViewGroup) getWindow().getDecorView() : castPresentation.stage();
         decor.addView(panel, lp);
         panel.bringToFront();
         refreshRoomPill();
@@ -1837,7 +2046,7 @@ public final class MainActivity extends Activity {
         SongRef ref = null;
         if (allRefs != null) for (SongRef s : allRefs) if (s != null && songId.equals(s.idxId)) { ref = s; break; }
         if (ref == null) {
-            Toast.makeText(this, "未找到房间歌曲，无法开始", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, tr("未找到房间歌曲，无法开始"), Toast.LENGTH_LONG).show();
             return;
         }
         // ★23:38 开跳前最后强制刷一次选角名牌：把全员(含最后一人)的 OK 标定格，避免刚 OK 就开跳看不到 OK
@@ -1862,7 +2071,7 @@ public final class MainActivity extends Activity {
                 if (leftSec <= 0) return;
                 if (selStartBtn != null) {
                     selStartBtn.setEnabled(false);
-                    selStartBtn.setText(leftSec + " 秒后开跳");
+                    selStartBtn.setText(leftSec + tr(" 秒后开跳"));
                     selStartBtn.setBackground(selBarBtnBg(theme.cPanel));
                     selStartBtn.setTextColor(barBtnTextColors(theme.cPanel, theme.cText));
                 }
@@ -1872,9 +2081,9 @@ public final class MainActivity extends Activity {
         ui.post(roomBeginCountdown);
         // ★预加载优化：立即启动 playSong——数据后台加载塞进倒计时窗口；准备页与起播由 playSong 内部闸门到 startAt。
         //  倒计时期间选角页名牌 OK 保持可见，到点各端同时秒开，不再被各自加载耗时错开。
-        try { playSong(playRef, startAt); } catch (Exception e) { Toast.makeText(this, "起歌失败：" + e.getMessage(), Toast.LENGTH_LONG).show(); }
+        try { playSong(playRef, startAt); } catch (Exception e) { Toast.makeText(this, tr("起歌失败：") + e.getMessage(), Toast.LENGTH_LONG).show(); }
         ui.postDelayed(() -> cancelRoomBeginCountdown(), Math.max(0, delay));
-        Toast.makeText(this, "房间比赛开始！", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, tr("房间比赛开始！"), Toast.LENGTH_SHORT).show();
     }
 
     /** 用房间成员构建名牌（复用 pkBadgePlayers 结构）。 */
@@ -2234,7 +2443,7 @@ public final class MainActivity extends Activity {
         bottom.setGravity(Gravity.CENTER_VERTICAL);
         final int[] sec = {PK_RESULT_BACK_SECONDS};
         final ImageView cd = new ImageView(this);
-        cd.setImageBitmap(shadowTitleBmp("返回歌单 " + sec[0] + " 秒", 16));
+        cd.setImageBitmap(shadowTitleBmp(tr("返回歌单 ") + sec[0] + tr(" 秒"), 16));
         cd.setAdjustViewBounds(true);
         cd.setTranslationX(-(dp(10) + dp(2))); // 抵消位图左内缩，与底栏左边缘对齐
         bottom.addView(cd, new LinearLayout.LayoutParams(-2, -2));
@@ -2252,7 +2461,7 @@ public final class MainActivity extends Activity {
         rExit.setTextSize(14);
         rExit.setBackground(selBarBtnBg(theme.cPanel));
         rExit.setTextColor(barBtnTextColors(theme.cPanel, theme.cText));
-        rExit.setOnClickListener(v -> gameConfirm("退出房间", "确定退出房间？", this::roomExitFlow));
+        rExit.setOnClickListener(v -> gameConfirm(tr("退出房间"), tr("确定退出房间？"), this::roomExitFlow));
         LinearLayout.LayoutParams bp2 = new LinearLayout.LayoutParams(dp(140), dp(52));
         bp2.rightMargin = dp(12);
         bottom.addView(rExit, bp2);
@@ -2261,7 +2470,7 @@ public final class MainActivity extends Activity {
             sec[0]--;
             if (sec[0] <= 0) { ui.removeCallbacks(roomResultCountdown); roomResultContinue(); }
             else {
-                if (cd.getParent() != null) cd.setImageBitmap(shadowTitleBmp("返回歌单 " + sec[0] + " 秒", 16));
+                if (cd.getParent() != null) cd.setImageBitmap(shadowTitleBmp(tr("返回歌单 ") + sec[0] + tr(" 秒"), 16));
                 ui.postDelayed(roomResultCountdown, 1000);
             }
         };
@@ -2404,7 +2613,7 @@ public final class MainActivity extends Activity {
                     ok[0] = adminUpload(fileName, data);
                 } catch (Exception ignored) {}
                 ui.post(() -> {
-                    if (ok[0]) Toast.makeText(MainActivity.this, "已接收歌曲：" + fileName, Toast.LENGTH_LONG).show();
+                    if (ok[0]) Toast.makeText(MainActivity.this, tr("已接收歌曲：") + fileName, Toast.LENGTH_LONG).show();
                     roomClient.refreshState();
                 });
                 return ok[0];
@@ -2413,7 +2622,7 @@ public final class MainActivity extends Activity {
                 ui.post(() -> { /* 进度在发歌页 SSE 展示，这里不弹窗打扰 */ });
             }
             @Override public void onError(String fileName, String msg) {
-                ui.post(() -> Toast.makeText(MainActivity.this, "传歌失败：" + msg, Toast.LENGTH_LONG).show());
+                ui.post(() -> Toast.makeText(MainActivity.this, tr("传歌失败：") + msg, Toast.LENGTH_LONG).show());
             }
         }, shareDir);
         int port = roomShare.startServing();
@@ -2432,7 +2641,7 @@ public final class MainActivity extends Activity {
 
     private TextView text(String s, int size) {
         TextView t = new TextView(this);
-        t.setText(s); t.setTextColor(theme.cText); t.setTextSize(size);
+        t.setText(tr(s)); t.setTextColor(theme.cText); t.setTextSize(size);
         return t;
     }
 
@@ -2441,7 +2650,7 @@ public final class MainActivity extends Activity {
      *  位图内容相对左边缘内缩 pad，用 translationX 抵消，保证标题文字与下方说明文字/按钮左边缘在同一竖线。 */
     private ImageView shadowTitle(String s, int sizeDp) {
         ImageView iv = new ImageView(this);
-        iv.setImageBitmap(shadowTitleBmp(s, sizeDp));
+        iv.setImageBitmap(shadowTitleBmp(tr(s), sizeDp));
         iv.setAdjustViewBounds(true);
         iv.setScaleType(ImageView.ScaleType.FIT_START);
         iv.setTranslationX(-(dp(10) + dp(2))); // 抵消位图左内缩，与其它文字/按钮左对齐统一
@@ -2694,7 +2903,7 @@ public final class MainActivity extends Activity {
 
     private Button button(String s) {
         Button b = new Button(this);
-        b.setText(s); b.setAllCaps(false);
+        b.setText(tr(s)); b.setAllCaps(false);
         b.setTextColor(theme.cText);
         b.setBackground(selector(theme.cPanel, theme.cFocus, theme.cPressed));
         return b;
@@ -2720,10 +2929,7 @@ public final class MainActivity extends Activity {
 
     /** 分区小标题：内部已 root.addView。 */
     private void section(String title) {
-        TextView t = new TextView(this);
-        t.setText(title);
-        t.setTextSize(15);
-        t.setTextColor(theme.cAccent);
+        TextView t=text(title,15);
         t.setTypeface(null, android.graphics.Typeface.BOLD);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
         lp.topMargin = dp(10); lp.bottomMargin = dp(4);
@@ -2733,7 +2939,7 @@ public final class MainActivity extends Activity {
     private EditText field(String hint, String value, boolean secret) {
         EditText e = new EditText(this);
         e.setSingleLine(true); e.setTextColor(theme.cText); e.setHintTextColor(theme.cMuted);
-        e.setHint(hint); e.setText(value);
+        e.setHint(tr(hint)); e.setText(value);
         if (secret) e.setInputType(129);
         return e;
     }
@@ -2779,7 +2985,7 @@ public final class MainActivity extends Activity {
 
         // 圆角矩形 logo：启动页默认内容。
         launchLogoView = new ImageView(this);
-        launchLogoView.setImageResource(R.drawable.app_icon);
+        launchLogoView.setImageResource(R.drawable.mobile_launcher);
         launchLogoView.setScaleType(ImageView.ScaleType.FIT_CENTER);
         int logoSize = dp(360);
         fl.addView(launchLogoView, new FrameLayout.LayoutParams(logoSize, logoSize, Gravity.CENTER));
@@ -2789,6 +2995,124 @@ public final class MainActivity extends Activity {
     }
 
     private boolean startupHomePending = true; // 启动后首次曲库就绪时切到运动记录首页（用户要求启动默认进首页）
+    private boolean startupHomeShownEarly;
+    private static final String PREF_DEVICE_LAYOUT = "device_layout";
+    private static final int REQ_PHONE_HOME = 780;
+    private boolean phoneHomeOpen;
+    private String phoneHomeDestination;
+
+    private boolean phoneMode() {
+        String saved = getSharedPreferences(PREF_DEVICE_LAYOUT, MODE_PRIVATE).getString("mode", "");
+        if ("phone".equals(saved)) return true;
+        if ("tablet".equals(saved)) return false;
+        int width = super.getResources().getConfiguration().smallestScreenWidthDp;
+        return width > 0 && width < 600 && getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN);
+    }
+
+    private boolean phoneNeedsExternalDisplay() {
+        return phoneMode() && castPresentation == null;
+    }
+
+    private void switchDeviceMode(boolean phone) {
+        getSharedPreferences(PREF_DEVICE_LAYOUT,MODE_PRIVATE).edit().putString("mode",phone?"phone":"tablet").apply();
+        phoneHomeDestination=null;
+        setControlOrientation(phone);
+        if(!phone){
+            phoneCastPanel=null;
+            if(castPresentation==null)castDisplayStatus=null;
+        }
+        if(phone){
+            if(castPresentation!=null&&castSettingsOpen)workoutHomeScreen();
+            openPhoneHome(false);
+        }else if(castPresentation!=null){
+            if(castSettingsOpen)workoutHomeScreen();
+            else showCastCenter();
+        }else preferredHome();
+    }
+
+    private void preferredHome() {
+        if (!phoneNeedsExternalDisplay() || castRestoreDisplayId >= 0) {
+            workoutHomeScreen();
+            return;
+        }
+        if(phoneHomeOpen||isFinishing())return;
+        stopPlayback();
+        atHome=true;
+        openPhoneHome(false);
+    }
+
+    private void openPhoneHome(boolean settings) {
+        if(!phoneMode()||phoneHomeOpen||isFinishing()||isDestroyed()||phoneCalibrationBusy())return;
+        setControlOrientation(true);
+        phoneHomeOpen=true;
+        phoneHomeDestination=null;
+        ensureMotionServer();
+        String[] labels={"手机体感","摄像头体感","体感手柄接入","独立投屏",
+                "玩家档案","心率广播","游戏设置","切换到PAD模式"};
+        String[] categories={"游戏设置","游戏文件","解码设置","界面设置","联机功能","崩溃日志","清除数据","返回"};
+        for(int i=0;i<labels.length;i++)labels[i]=tr(labels[i]);
+        for(int i=0;i<categories.length;i++)categories[i]=tr(categories[i]);
+        startActivityForResult(new Intent(this,PhoneModeHomeActivity.class)
+                .putExtra(PhoneModeHomeActivity.EXTRA_LABELS,labels)
+                .putExtra("phone_settings",categories)
+                .putExtra("local_ip_label",tr("本机IP"))
+                .putExtra("connected_label",tr("已连接"))
+                .putExtra("offline_label",tr("未连接"))
+                .putExtra("exit_label",tr("退出游戏"))
+                .putExtra("version_label",tr("版本"))
+                .putExtra("saver_label",tr("常亮显示当前歌曲（防烧屏）"))
+                .putExtra("open_settings",settings)
+                .putExtra("cast_active",castPresentation!=null)
+                .putExtra("cast_hint",tr("请先启动独立投屏")),REQ_PHONE_HOME);
+    }
+
+    private void routePhoneHomeAction(int result,Intent data){
+        phoneHomeOpen=false;
+        if(!active)loadPlayerCards();
+        if(result!=RESULT_OK||data==null){
+            if(castPresentation!=null)showCastCenter();
+            else if(!closingPhoneController)exitGame();
+            else preferredHome();
+            closingPhoneController=false;
+            return;
+        }
+        String action=data.getStringExtra(PhoneModeHomeActivity.EXTRA_ACTION);
+        phoneHomeDestination=action;
+        if("exit".equals(action)){exitGame();return;}
+        if(PhoneModeHomeActivity.TABLET.equals(action)){switchDeviceMode(false);return;}
+        if(PhoneModeHomeActivity.CAST.equals(action)){
+            showPhoneCast();
+            return;
+        }
+        if(!openCastSettingsPage()){openPhoneHome(true);return;}
+        atHome=true;
+        inSettingsSub=true;
+        switch(action==null?"":action){
+            case "library":settings(false);break;
+            case "decoder":decoderSettings();break;
+            case "interface":uiSettings();break;
+            case "online":onlineMenu();break;
+            case "logs":crashLogScreen();break;
+            case "clear":clearDataScreen();break;
+
+            default:openPhoneHome(true);
+        }
+    }
+    private boolean closingPhoneController;
+
+    private void scheduleStartupHome() {
+        final long shownAt = launchShownAt;
+        long duration = theme != null && theme.showLaunchCover ? theme.launchDurationMs : 0;
+        ui.postDelayed(() -> {
+            if (!startupHomePending || launchShownAt != shownAt || root != null) return;
+            startupHomeShownEarly = true;
+            startupHomePending = false;
+            if (allRefs == null) allRefs = new ArrayList<>();
+            if (currentRefs == null) currentRefs = allRefs;
+            preferredHome();
+        }, Math.max(0, duration - (System.currentTimeMillis() - shownAt)));
+    }
+
 
     /** 启动页显示完毕后进入列表：主题开了满屏图时至少停留 launch.durationMs，否则维持原有节奏。
      *  曲库就绪后先跑原流程（加载 allRefs/背景），再切到运动记录首页（仅首次）。 */
@@ -2798,7 +3122,7 @@ public final class MainActivity extends Activity {
             wait = theme.launchDurationMs - (System.currentTimeMillis() - launchShownAt);
         Runnable wrapped = () -> {
             go.run();
-            if (startupHomePending) { startupHomePending = false; workoutHomeScreen(); }
+            if (startupHomePending) { startupHomePending = false; preferredHome(); }
         };
         if (wait > 0) ui.postDelayed(wrapped, wait); else ui.post(wrapped);
     }
@@ -2813,6 +3137,7 @@ public final class MainActivity extends Activity {
             try {
                 if (localRoot != null) {
                     bytes = readLibFile(rel, 3_000_000);
+                } else if(webdavCfg!=null){bytes=webdavCfg.readSmall(rel);
                 } else if (root != null) {
                     SmbFile cv = new SmbFile(root, rel);
                     if (cv.exists()) bytes = readAll(cv.getInputStream(), 3_000_000);
@@ -2848,9 +3173,184 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private Button currentSettingBack;
+    private LinearLayout settingBackOwner;
+    private Button settingBack(){
+        final Button b=button("返回");
+        currentSettingBack=b;settingBackOwner=root;
+        final LinearLayout owner=root;
+        b.post(()->{if(owner==root&&b.isAttachedToWindow()&&currentSettingBack==b)dockSettings(owner,b);});
+        return b;
+    }
+    private void dockSettings(LinearLayout page, Button back){
+        View content=page.getParent() instanceof ScrollView?(View)page.getParent():page;
+        if(!(content.getParent() instanceof FrameLayout)||!(back.getParent() instanceof ViewGroup))return;
+        FrameLayout frame=(FrameLayout)content.getParent();
+        ViewGroup old=(ViewGroup)back.getParent();
+        View priorAction=frame.findFocus();boolean focused=back.hasFocus();
+        ArrayList<Button> actions=new ArrayList<>();
+        if(old instanceof LinearLayout&&((LinearLayout)old).getOrientation()==LinearLayout.HORIZONTAL){
+            for(int i=0;i<old.getChildCount();i++){
+                View v=old.getChildAt(i);
+                if(v!=back&&v instanceof Button)actions.add((Button)v);
+            }
+            if(old.getParent()==page)page.removeView(old);
+        }
+        old.removeView(back);
+        for(int i=page.getChildCount()-1;i>=0;i--){
+            View v=page.getChildAt(i);
+            if(v instanceof Button&&"footerAction".equals(v.getTag())){if(v.getVisibility()!=View.GONE)actions.add(0,(Button)v);}
+        }
+        int inset=dp(32),bottom=dp(14),height=dp(44);
+        boolean bounded=false;
+        for(int i=0;i<page.getChildCount();i++){
+            View v=page.getChildAt(i);
+            if(v instanceof android.widget.AbsListView||v instanceof ScrollView||
+               (v.getLayoutParams() instanceof LinearLayout.LayoutParams&&((LinearLayout.LayoutParams)v.getLayoutParams()).weight>0))bounded=true;
+        }
+        if(content==page&&!bounded&&!"smbBrowser".equals(page.getTag())){
+            int index=frame.indexOfChild(page);
+            View prior=page.findFocus();
+            frame.removeView(page);
+            ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);
+            scroll.addView(page,new ScrollView.LayoutParams(-1,-2));
+            frame.addView(scroll,index,new FrameLayout.LayoutParams(-1,-1));content=scroll;
+            if(prior!=null)prior.requestFocus();
+        }
+        FrameLayout.LayoutParams body=new FrameLayout.LayoutParams(-1,-1);
+        body.bottomMargin=height+bottom+dp(9);
+        content.setLayoutParams(body);
+        page.setPadding(page.getPaddingLeft(),page.getPaddingTop(),page.getPaddingRight(),dp(4));
+        LinearLayout dock=new LinearLayout(this);dock.setBaselineAligned(false);
+        dock.setGravity(Gravity.CENTER_VERTICAL);dock.setClipChildren(false);
+        FrameLayout.LayoutParams pos=new FrameLayout.LayoutParams(-1,height,Gravity.LEFT|Gravity.BOTTOM);
+        pos.leftMargin=inset;pos.rightMargin=inset;pos.bottomMargin=bottom;
+        frame.addView(dock,pos);
+        actions.add(0,back);
+        for(Button item:actions){
+            if(item.getParent() instanceof ViewGroup)((ViewGroup)item.getParent()).removeView(item);
+            if ("phoneModeRight".equals(item.getTag())) {
+                dock.addView(new android.widget.Space(this),new LinearLayout.LayoutParams(0,1,1f));
+                if(back.getId()==View.NO_ID)back.setId(View.generateViewId());
+                if(item.getId()==View.NO_ID)item.setId(View.generateViewId());
+                back.setNextFocusRightId(item.getId());
+                item.setNextFocusLeftId(back.getId());
+            }
+            dock.addView(item,new LinearLayout.LayoutParams(dp(160),height));styleOption(item);
+            item.setGravity(Gravity.CENTER);item.setSingleLine(true);item.setPadding(dp(6),0,dp(6),0);
+            if(android.os.Build.VERSION.SDK_INT>=26)item.setAutoSizeTextTypeUniformWithConfiguration(10,16,1,android.util.TypedValue.COMPLEX_UNIT_SP);
+        }
+        dock.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
+            if(r<=l)return;
+            int gap=dp(12),w=Math.min(dp(190),Math.max(1,(r-l-gap*(actions.size()-1))/actions.size()));
+            for(Button item:actions){
+                LinearLayout.LayoutParams lp=(LinearLayout.LayoutParams)item.getLayoutParams();
+                if(lp.width!=w||lp.height!=height){
+                    lp.width=w;lp.height=height;lp.setMargins(item==back?0:gap,0,0,0);
+                    item.setLayoutParams(lp);
+                }
+            }
+        });
+        // Only redirect on entry from the content area. Preserve left/right and touch.
+        android.view.ViewTreeObserver.OnGlobalFocusChangeListener entry=(from,to)->{
+            if(root!=page||to==null||from==null||to.getParent()!=dock||from.getParent()==dock||dock.isInTouchMode())return;
+            for(Button candidate:actions){
+                if(candidate==back||!candidate.isShown()||!candidate.isEnabled()||!candidate.isFocusable())continue;
+                if(candidate!=to)candidate.requestFocus();
+                return;
+            }
+            if(to!=back)back.requestFocus();
+        };
+        dock.getViewTreeObserver().addOnGlobalFocusChangeListener(entry);
+        dock.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener(){
+            public void onViewAttachedToWindow(View view){}
+            public void onViewDetachedFromWindow(View view){
+                android.view.ViewTreeObserver obs=view.getViewTreeObserver();
+                if(obs.isAlive())obs.removeOnGlobalFocusChangeListener(entry);
+            }
+        });
+        if(focused)back.requestFocus();
+        else if(priorAction!=null&&actions.contains(priorAction))priorAction.requestFocus();
+    }
+    private boolean previousSetting(){
+        if(currentSettingBack==null||settingBackOwner!=root||!currentSettingBack.isShown()
+                ||!currentSettingBack.isEnabled()||inGameDialog||active)return false;
+        return currentSettingBack.performClick();
+    }
+
+    private void secondaryStyle(LinearLayout page,TextView note){
+        if(root!=page)return;
+        if(note.getText().length()>0){
+            note.setTextSize(15);note.setLineSpacing(dp(3),1f);
+            note.setPadding(dp(17),dp(10),dp(17),dp(10));
+            note.setBackground(menuSurface(withAlpha(theme.cPanel,170),withAlpha(theme.cText,32)));
+        }
+        for(int i=0;i<page.getChildCount();i++){
+            View item=page.getChildAt(i);
+            if(item instanceof EditText||item instanceof Button)styleOption((TextView)item);
+        }
+    }
+    private void styleOption(TextView item){
+        boolean edit=item instanceof EditText;
+        boolean back=!edit&&(item==currentSettingBack||tr("返回").contentEquals(item.getText())||("‹    "+tr("返回")).contentEquals(item.getText()));
+        if(back)item.setText("‹    "+tr("返回"));
+        android.graphics.drawable.StateListDrawable bg=new android.graphics.drawable.StateListDrawable();
+        bg.addState(new int[]{android.R.attr.state_pressed},menuSurface(theme.cPressed,theme.cText));
+        bg.addState(new int[]{android.R.attr.state_focused},menuSurface(edit?theme.cPanel:theme.cFocus,edit?theme.cFocus:withAlpha(readableOn(theme.cFocus),155)));
+        bg.addState(new int[0],menuSurface(withAlpha(theme.cPanel,back?145:228),withAlpha(theme.cText,back?100:42)));
+        item.setBackground(bg);
+        item.setGravity(Gravity.LEFT|Gravity.CENTER_VERTICAL);
+        item.setTextSize(16);item.setMinHeight(dp(37));item.setMinimumHeight(dp(37));
+        item.setPadding(dp(18),dp(5),dp(18),dp(5));
+        if(!edit)item.setTextColor(new android.content.res.ColorStateList(new int[][]{new int[]{android.R.attr.state_focused},new int[0]},new int[]{readableOn(theme.cFocus),theme.cText}));
+        if(item.getLayoutParams() instanceof LinearLayout.LayoutParams){
+            LinearLayout.LayoutParams lp=(LinearLayout.LayoutParams)item.getLayoutParams();
+            if(back){lp.topMargin=(item.getParent() instanceof LinearLayout&&((LinearLayout)item.getParent()).getOrientation()==LinearLayout.HORIZONTAL)?0:dp(16);lp.width=dp(190);}
+            if(item.getParent() instanceof LinearLayout&&((LinearLayout)item.getParent()).getOrientation()==LinearLayout.HORIZONTAL){
+                lp.topMargin=0;lp.bottomMargin=0;item.setMinHeight(dp(42));item.setMinimumHeight(dp(42));
+            }else lp.bottomMargin=dp(5);
+            item.setLayoutParams(lp);
+        }
+    }
+    private void welcomeLibrary(){
+        LinearLayout steps=new LinearLayout(this);steps.setOrientation(LinearLayout.VERTICAL);
+        String[][] guide={{"01","选择来源","本地文件夹、U 盘、局域网共享或 WebDAV 云盘"},
+                          {"02","找到曲库","选择包含 songs、skin 和 list 的上级目录"},
+                          {"03","开始舞动","确认后自动加载，下次启动直接连接"}};
+        for(String[] g:guide){
+            LinearLayout line=new LinearLayout(this);line.setGravity(Gravity.CENTER_VERTICAL);line.setBaselineAligned(false);
+            line.setPadding(dp(14),dp(10),dp(14),dp(10));line.setBackground(menuSurface(withAlpha(theme.cBg,160),withAlpha(theme.cText,28)));
+            TextView num=text(g[0],15);num.setTypeface(null,android.graphics.Typeface.BOLD);num.setGravity(Gravity.CENTER);
+            num.setBackground(menuSurface(theme.cFocus,Color.TRANSPARENT));num.setTextColor(readableOn(theme.cFocus));
+            line.addView(num,new LinearLayout.LayoutParams(dp(38),dp(32)){{rightMargin=dp(14);}});
+            TextView title=text(g[1],17);title.setTypeface(null,android.graphics.Typeface.BOLD);
+            line.addView(title,new LinearLayout.LayoutParams(dp(108),-2));
+            TextView hint=text(g[2],14);hint.setTextColor(theme.cMuted);
+            line.addView(hint,new LinearLayout.LayoutParams(0,-2,1));
+            steps.addView(line,new LinearLayout.LayoutParams(-1,-2){{bottomMargin=dp(9);}});
+        }
+        gameDialog(tr("欢迎使用舞动TV"),tr("游戏不含歌曲。连接自己的曲库，只需三步。"),steps,
+            new String[]{"选择曲库","稍后设置"},new Runnable[]{()->settings(true),null});
+        gameDialogFocus=0;applyGameDialogFocus();
+    }
+
+    private boolean mobileForm(){
+        return (castPresentation==null||castSettingsOpen||buildingCastCenter)
+                && (inSettingsSub||PhoneModeHomeActivity.CAST.equals(phoneHomeDestination)) && phoneMode();
+    }
     private void screen(String title) {
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
+        if(mobileForm()){
+            root.setPadding(dp(20),dp(16),dp(20),dp(16));
+            root.setBackgroundColor(0xff101427);
+            if(title!=null&&!title.isEmpty()){
+                TextView header=text(title,22);
+                header.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+                header.setPadding(0,0,0,dp(14));
+                root.addView(header);
+            }
+        }else{
         root.setPadding(dp(32), dp(18), dp(32), dp(18));
         root.setBackgroundColor(theme.cBg);
         if (title != null && !title.isEmpty()) {
@@ -2859,10 +3359,18 @@ public final class MainActivity extends Activity {
             tlp.bottomMargin = dp(14); // 标题与下方状态/选项拉开距离，不贴合
             root.addView(tv, tlp);
         }
+        }
         status = text("", 16);
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
         slp.bottomMargin = dp(12); // 说明文字与下方按钮/内容拉开，形成一个清晰区域
         root.addView(status, slp);
+        if(title!=null&&(inSettingsSub||title.contains("设置")||title.contains("曲库")||title.contains("发现共享")||title.contains("皮肤")||title.contains("接口"))){
+            LinearLayout page=root;TextView note=status;
+            page.post(()->secondaryStyle(page,note));
+            if((title.contains("设置")||title.contains("接口"))&&!title.contains("体感测试")&&!title.contains("目录")&&!title.contains("移动存储")&&!title.contains("蓝牙搜索")&&!title.contains("心率体感")){
+                ScrollView sc=new ScrollView(this);sc.setFillViewport(true);sc.addView(page);screenWrap=sc;
+            }
+        }
         installScreen();
     }
 
@@ -2921,28 +3429,37 @@ public final class MainActivity extends Activity {
         Canvas c = new Canvas(out);
         float r = dp(16);
 
-        // 阴影：主题 cover.shadowColor 圆角矩形，向下偏移后模糊（缺省黑）
-        Paint sh = new Paint(Paint.ANTI_ALIAS_FLAG);
-        sh.setColor(theme.coverShadowColor);
-        sh.setAlpha(theme.coverShadowAlpha);
-        sh.setMaskFilter(new BlurMaskFilter(dp(10), BlurMaskFilter.Blur.NORMAL));
-        RectF sr = new RectF(pad, pad + dp(8), pad + cw, pad + ch + dp(8));
-        c.drawRoundRect(sr, r, r, sh);
+        float scale = Math.min((float) cw / src.getWidth(), (float) ch / src.getHeight());
+        float imageWidth = src.getWidth() * scale;
+        float imageHeight = src.getHeight() * scale;
+        float left = pad + (cw - imageWidth) / 2f;
+        float top = pad + (ch - imageHeight) / 2f;
+        RectF image = new RectF(left, top, left + imageWidth, top + imageHeight);
 
-        // 外发光：主题 cover.glowColor 圆角矩形略外扩后模糊（缺省黑）
+        Paint shadow = new Paint(Paint.ANTI_ALIAS_FLAG);
+        shadow.setColor(theme.coverShadowColor);
+        shadow.setAlpha(theme.coverShadowAlpha);
+        shadow.setMaskFilter(new BlurMaskFilter(dp(10), BlurMaskFilter.Blur.NORMAL));
+        RectF shadowRect = new RectF(image);
+        shadowRect.offset(0, dp(8));
+        c.drawRoundRect(shadowRect, r, r, shadow);
+
         Paint glow = new Paint(Paint.ANTI_ALIAS_FLAG);
         glow.setColor(theme.coverGlowColor);
         glow.setAlpha(theme.coverGlowAlpha);
         glow.setMaskFilter(new BlurMaskFilter(dp(14), BlurMaskFilter.Blur.NORMAL));
-        RectF gr = new RectF(pad - dp(3), pad - dp(3), pad + cw + dp(3), pad + ch + dp(3));
-        c.drawRoundRect(gr, r + dp(3), r + dp(3), glow);
+        RectF glowRect = new RectF(image);
+        glowRect.inset(-dp(3), -dp(3));
+        c.drawRoundRect(glowRect, r + dp(3), r + dp(3), glow);
 
-        // 封面本体：用 BitmapShader 填进圆角矩形，实现圆角切割
-        Bitmap scaled = Bitmap.createScaledBitmap(src, cw, ch, true);
-        Paint cp = new Paint(Paint.ANTI_ALIAS_FLAG);
-        cp.setShader(new BitmapShader(scaled, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP));
-        RectF cf = new RectF(pad, pad, pad + cw, pad + ch);
-        c.drawRoundRect(cf, r, r, cp);
+        BitmapShader shader = new BitmapShader(src, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+        Matrix transform = new Matrix();
+        transform.setScale(scale, scale);
+        transform.postTranslate(left, top);
+        shader.setLocalMatrix(transform);
+        Paint artwork = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        artwork.setShader(shader);
+        c.drawRoundRect(image, r, r, artwork);
         return out;
     }
 
@@ -3049,7 +3566,7 @@ public final class MainActivity extends Activity {
                 motionServer.pushNowPlaying(pTitle, pArtist, pVer, cachedCover);
             }
         } else work.execute(() -> {
-            Bitmap bmp = cachedCover; // 游戏包原图优先，命中则不再读列表缩略图
+            Bitmap bmp = cachedCover != null ? cachedCover : readSongFolderCover(ref, false);
             if (bmp == null && rel != null && !rel.isEmpty()) {
                 try {
                     if (localRoot != null) {
@@ -3106,6 +3623,7 @@ public final class MainActivity extends Activity {
         // screen(null) 内部已调用 installScreen()，这里只把内容加进 root，避免重复挂载
         root.addView(box, new LinearLayout.LayoutParams(-1, 0, 1));
         prepareBox = box;
+        mountSongLoadProgress(screenContainer);
     }
 
     /**
@@ -3179,7 +3697,9 @@ public final class MainActivity extends Activity {
         FrameLayout fl = new FrameLayout(this);
         fl.setBackgroundColor(theme.blackColor); // 背景视频淡出后露出的过渡底色（皮肤 transition.blackColor，缺省黑）
         screenContainer = fl;
-        if (themeBgFile != null && themeBgFile.exists() && theme.bgFile != null && !theme.bgFile.isEmpty()) {
+        if(mobileForm()){
+            fl.setBackgroundColor(0xff101427);
+        }else         if (themeBgFile != null && themeBgFile.exists() && theme.bgFile != null && !theme.bgFile.isEmpty()) {
             bgView = new SkinTheme.VideoBgView(this, themeBgFile);
             fl.addView(bgView, new FrameLayout.LayoutParams(-1, -1));
             root.setBackgroundColor(Color.TRANSPARENT);
@@ -3205,7 +3725,7 @@ public final class MainActivity extends Activity {
                 if (target != null && target.getParent() != null) {
                     target.setFocusableInTouchMode(true);
                     target.requestFocus();
-                    target.requestFocusFromTouch();
+                    if (target.getVisibility() == View.VISIBLE) target.requestFocusFromTouch();
                 }
                 pendingNavFocus = -1;
             });
@@ -3230,7 +3750,7 @@ public final class MainActivity extends Activity {
 
         // 顶部游戏图标（圆角矩形 app_icon），不抢遥控器焦点
         ImageView logo = new ImageView(this);
-        logo.setImageResource(R.drawable.app_icon);
+        logo.setImageResource(R.drawable.mobile_launcher);
         logo.setScaleType(ImageView.ScaleType.FIT_CENTER); // 正方形图完整显示，不裁切
         logo.setFocusable(false);
         // 与下面导航按钮列同宽(dp(80))、同中线：左右 margin 归零，从内容区左边缘起排。
@@ -3246,7 +3766,8 @@ public final class MainActivity extends Activity {
         navButtons = new Button[navLabels.length];
         for (int i = 0; i < navLabels.length; i++) {
             Button b = new Button(this);
-            b.setText(navLabels[i]); b.setAllCaps(false);
+            b.setText(tr(navLabels[i]));
+            if(theme.strings!=null&&!"zh-Hans".equals(theme.language))b.setTextSize(13); b.setAllCaps(false);
             b.setTextSize(13);
             int normal = (i == activeIndex) ? theme.cAccent : theme.cPanel;
             b.setBackground(selector(normal, theme.cFocus, theme.cPressed));
@@ -3268,6 +3789,7 @@ public final class MainActivity extends Activity {
                 else if (idx == 5) searchScreen();
                 else if (idx == 6) settingsMenu();
             });
+            if (i == 6 && castPresentation != null) b.setVisibility(View.GONE);
             sideBar.addView(b, new LinearLayout.LayoutParams(dp(80), dp(52)));
             navButtons[i] = b;
         }
@@ -3438,7 +3960,7 @@ public final class MainActivity extends Activity {
             simDemoOn = now;
             searchQuery = "";
             if (queryView != null) queryView.setText("");
-            Toast.makeText(this, now ? "已开启演示模式" : "已关闭演示模式", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, now ? tr("已开启演示模式") : tr("已关闭演示模式"), Toast.LENGTH_LONG).show();
         } else if (code.length() > 6 && code.startsWith("CODE") && code.endsWith("OK")) {
             final TextView qv = queryView;
             pkCodeSubmitPending = () -> {
@@ -3479,7 +4001,7 @@ public final class MainActivity extends Activity {
             }
             final boolean success = ok[0];
             ui.post(() -> {
-                Toast.makeText(this, tip[0], Toast.LENGTH_LONG).show();
+                Toast.makeText(this, tr(tip[0]), Toast.LENGTH_LONG).show();
                 if (success) {
                     // 若当前在歌曲/首页相关页，触发一次火焰与胶囊刷新以反映开关
                     try { refreshPkFlameFlags(); } catch (Exception ignored) {}
@@ -3627,7 +4149,7 @@ public final class MainActivity extends Activity {
         nameView.setSingleLine(true);
         nameView.setEllipsize(TextUtils.TruncateAt.END);
         top.addView(nameView, new LinearLayout.LayoutParams(0, -2, 1f));
-        TextView cntView = text("当前有 " + realCount + " 首歌曲", 14);
+        TextView cntView = text(formatLine(tr("当前有 {0} 首歌曲"),realCount),14);
         cntView.setTextColor(theme.cMuted);
         top.addView(cntView, new LinearLayout.LayoutParams(-2, -2));
         contentArea.addView(top, new LinearLayout.LayoutParams(-1, -2) {{ bottomMargin = dp(10); }});
@@ -3684,7 +4206,7 @@ public final class MainActivity extends Activity {
             try { original = Integer.parseInt(key); } catch (Exception e) { original = 0; }
             String verRel = verLogoRel(original);
             Bitmap bmp = iconCache.get(verRel);
-            if (bmp == null) requestIcon(verRel, "list/verlogo/jd.png");
+            if (bmp == null) requestIcon(verRel, "list/verlogo/dtv.png");
 
             LinearLayout card = new LinearLayout(MainActivity.this);
             card.setOrientation(LinearLayout.VERTICAL);
@@ -3781,13 +4303,13 @@ public final class MainActivity extends Activity {
         // ★用户定稿(12-06)：顶部一行两端对齐——左上排序标题(歌曲页滚动跟随；收藏页显示当前收藏顺序)，
         // 右上「当前有N首歌曲」，与列表二级版本歌曲页统一。
         songSortTitleView = text(inFavorites
-                ? ("收藏 · " + FAV_SORT_NAMES[favSortMode()]) : "", 14);
+                ? (tr("收藏")+" · "+tr(FAV_SORT_NAMES[favSortMode()])) : "", 14);
         songSortTitleView.setTextColor(readableOn(themeBgWithMask())); // ★用户定稿(12-06)：与首页标题/统计文字同配色(暗主题白/亮主题深色)
-        songSortTitleView.setSingleLine(true);
+        songSortTitleView.setSingleLine(true);songSortTitleView.setEllipsize(TextUtils.TruncateAt.END);
         // ★房间2.0：玩家视角左上角原排序位固定「房主 X 正在选歌」；房主视角保持排序标题不变
         if (roomOnSongs && roomClient != null && roomClient.isInRoom() && !roomClient.isHost) {
             String hn = roomHostNick();
-            songSortTitleView.setText("房主" + (hn.isEmpty() ? " " : " " + hn + " ") + "正在选歌");
+            songSortTitleView.setText(tr("房主") + (hn.isEmpty() ? " " : " " + hn + " ") + tr("正在选歌"));
         }
         // ★12-06 04:14 修复「歌曲/收藏页全空白」：删掉独立空 View spacer——它把 top 撑满 parent 高度，
         //   把 GridView 挤成 0 高（控件树无 GridView 节点、顶栏文字掉到屏幕正中）。
@@ -3795,7 +4317,7 @@ public final class MainActivity extends Activity {
         //   标题靠左、提示+数量靠右，视觉位置不变，但不会撑满。
         top.addView(songSortTitleView, new LinearLayout.LayoutParams(0, -2, 1f));
         // ★用户23:21定稿：歌曲列表顶部不显示任何PK胶囊/火焰标志，已删除。
-        songSortHintView = text(inFavorites ? FAV_SORT_HINT : SORT_HINT, 14); // ★与右侧数量同为14号字
+        songSortHintView = text(inFavorites ? FAV_SORT_HINT : SORT_HINTS_SONG[0], 14); // ★与右侧数量同为14号字
         songSortHintView.setTextColor(theme.cMuted);
         songSortHintView.setSingleLine(true);
         LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(-2, -2);
@@ -3805,8 +4327,8 @@ public final class MainActivity extends Activity {
         // ★房间2.0：房间歌曲页右上角显示"房间内拥有共同歌曲 N 首"（N=全员曲库交集数）；普通页维持原样
         boolean roomSongPage = roomOnSongs && roomClient != null && roomClient.isInRoom();
         songCountView = text(roomSongPage
-                ? ("房间内拥有共同歌曲 " + count + " 首")
-                : ("当前有 " + count + " 首歌曲"), 14); // ★0.1007：提升为字段供导入进度复用
+                ? formatLine(tr("房间内拥有共同歌曲 {0} 首"),count)
+                : formatLine(tr("当前有 {0} 首歌曲"),count), 14); // ★0.1007：提升为字段供导入进度复用
         songCountView.setTextColor(theme.cMuted);
         top.addView(songCountView, new LinearLayout.LayoutParams(-2, -2));
         LinearLayout.LayoutParams topLp = new LinearLayout.LayoutParams(-1, -2);
@@ -3832,28 +4354,79 @@ public final class MainActivity extends Activity {
 
     /** 手柄列表项：每台已连接手柄一个按钮，点击进入手柄设置页。 */
     private LinearLayout padListBox;
+    private final ArrayList<String> visiblePadKeys=new ArrayList<>();
 
     /** 本机手柄列表定时刷新：只更新三轴数字，不重建按钮（重建会把焦点冲掉跳到顶部蓝牙按钮）。 */
     private final Runnable padListTick = new Runnable() {
         @Override public void run() {
-            if (padListBox != null && padListBox.getParent() != null) refreshPadListGyro();
-            ui.postDelayed(this, 600);
+            if(padListBox==null||!padListBox.isAttachedToWindow())return;
+            ArrayList<String> keys=new ArrayList<>();
+            for(MotionController.Pad pad:motion.listPads())keys.add(PadPrefs.padKey(pad));
+            if(keys.equals(visiblePadKeys))refreshPadListGyro();
+            else renderPadList();
+            ui.postDelayed(this,600);
         }
     };
 
+    private void motionSettingsMenu(){
+        atHome=true;
+        inSettingsSub=true;
+        ui.removeCallbacks(padListTick);
+        screen("体感与心率");
+        status.setVisibility(View.GONE);
+        String ip=CrashLogServer.localIp(this);
+        String help=ip==null||ip.isEmpty()
+                ? "先在手机上安装并打开「舞动TV 体感控制器」。PAD 连上局域网后，这里会显示连接地址。"
+                : formatLine(tr("手机中安装并打开「舞动TV 体感控制器」，连接到{0}，即可控制。"),ip);
+        View phoneHint=settingsRow("手机体感",help,false);
+        View video=settingsRow("摄像头体感","使用本机前置摄像头，调整人物样式和视频捕捉显示。");
+        boolean directController=android.os.Build.VERSION.SDK_INT>=android.os.Build.VERSION_CODES.S;
+        String controllerHelp=directController
+                ? tr("配对蓝牙手柄，查看体感状态和按键设置。")
+                : tr("本机直连需要 Android 12 或更高版本。")+"\n"
+                    +tr("也可将手柄连接到安装了「舞动TV 体感控制器」的手机后，再连接本机来操作。")+"\n"
+                    +tr("中转手机也需要 Android 12 或更高版本。");
+        View controller=settingsRow("体感手柄接入",controllerHelp,directController);
+        View heart=settingsRow("心率广播",bleHr!=null&&bleHr.isConnected()?"已连接":"未连接");
+        video.setOnClickListener(v->localCameraSettings());
+        if(directController)controller.setOnClickListener(v->padBluetoothScreen());
+        heart.setOnClickListener(v->heartRateScreen());
+        ScrollView options=new ScrollView(this);
+        options.setVerticalScrollBarEnabled(false);
+        LinearLayout rows=new LinearLayout(this);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        options.addView(rows,new ScrollView.LayoutParams(-1,-2));
+        rows.addView(phoneHint);
+        rows.addView(video);
+        rows.addView(controller);
+        rows.addView(heart);
+        root.addView(options,new LinearLayout.LayoutParams(-1,0,1f));
+        Button back=settingBack();
+        back.setOnClickListener(v -> {
+            if (motionSettingsFromCast) {
+                motionSettingsFromCast = false;
+                castSetupScreen();
+            } else settingsMenu();
+        });
+        root.addView(back);
+        focusNextFrame(video);
+    }
+
     /** 本机体感设置页：手柄列表（每台可点进设置看三轴角速度）+ 蓝牙搜索 + 心率广播。★用户12-09：体感测试已移除，看角速度即可。 */
-    private void padBluetoothScreen() {
+    private void padBluetoothScreen(){padBluetoothScreen(null);}
+
+    private void padBluetoothScreen(String focusKey) {
         atHome = true;
         inSettingsSub = true;
         inPadKeyMap = false;
         stopPadGyroWatch();
-        screen("PAD版 · 心率体感");
-        status.setText("手柄连上后自动采集体感；点手柄进入设置（改昵称/绑卡/按键/三轴）");
+        screen("体感手柄接入");
+        status.setText(tr("请先在系统蓝牙中配对并连接手柄，返回后自动刷新手柄列表。"));
 
-        Button scan = button("蓝牙搜索与配对");
-        Button hrBtn = button("心率广播；" + (bleHr != null && bleHr.isConnected() ? "已连接" : "未连接"));
-        Button back = button("返回");
-        root.addView(scan); root.addView(hrBtn); root.addView(back);
+        Button scan = button("打开系统蓝牙设置");
+        Button back = settingBack();
+        root.addView(scan);
+        root.addView(back);
 
         refreshLocalPadBinds();   // 卡库改名/删除后同步一次手柄绑定，选角页名牌用最新卡
         section("手柄列表");
@@ -3861,11 +4434,11 @@ public final class MainActivity extends Activity {
         renderPadList();
         ui.removeCallbacks(padListTick); ui.post(padListTick);
 
-        scan.setOnClickListener(v -> withBtPermission(this::motionScan));
-        hrBtn.setOnClickListener(v -> heartRateScreen());
-        back.setOnClickListener(v -> { ui.removeCallbacks(padListTick); settingsMenu(); });
-        enableScreenScroll(); // ★PAD触屏：手柄多时列表可滚动
-        focusNextFrame(scan);
+        scan.setOnClickListener(v -> openSystemBluetooth());
+        back.setOnClickListener(v -> motionSettingsMenu());
+        enableScreenScroll();
+        View target=focusKey==null?null:padListBox.findViewWithTag(focusKey);
+        focusNextFrame(target==null?scan:target);
     }
 
     /** 手柄列表项名字缓存：key → 设备原名，供只更新三轴文字时复用（不重建按钮）。 */
@@ -3926,17 +4499,19 @@ public final class MainActivity extends Activity {
     private void renderPadList() {
         if (padListBox == null) return;
         padListBox.removeAllViews();
+        visiblePadKeys.clear();
         java.util.List<MotionController.Pad> pads = motion != null ? motion.listPads() : new java.util.ArrayList<>();
         if (pads.isEmpty()) {
             TextView t = new TextView(this);
-            t.setText("未检测到已连接手柄。请先用上方「蓝牙搜索与配对」配对手柄，或直接用线连接。");
-            t.setTextSize(13); t.setTextColor(theme.cMuted);
+            t.setText(tr("未检测到已连接手柄。请在系统蓝牙中连接手柄，或使用有线连接。"));
+            t.setTextSize(13); t.setTextColor(theme.cText);
             padListBox.addView(t);
             return;
         }
         for (MotionController.Pad p : pads) {
             PadPrefs.rememberPad(this, p);
             final String key = PadPrefs.padKey(p);
+            visiblePadKeys.add(key);
             padListNameCache.put(key, p.name == null ? "" : p.name);
             Button b = new Button(this);
             b.setTag(key);
@@ -3954,7 +4529,7 @@ public final class MainActivity extends Activity {
     private final Runnable padDetailGyroTick = new Runnable() {
         @Override public void run() {
             if (padDetailGyroView == null || padDetailGyroView.getParent() == null) return;
-            padDetailGyroView.setText("三轴角速度  " + padGyroAxesOf(padDetailGyroKey) + "  rad/s"
+            padDetailGyroView.setText(tr("三轴角速度  ") + padGyroAxesOf(padDetailGyroKey) + "  rad/s"
                     + (padGyroAlive(padDetailGyroKey) ? "" : "\n（暂无数据，请晃动该手柄）"));
             ui.postDelayed(this, 400);
         }
@@ -3970,8 +4545,8 @@ public final class MainActivity extends Activity {
 
         if (!PadPrefs.hasAnyBinding(this, key)) {
             TextView warn = new TextView(this);
-            warn.setText("注意：此手柄尚未设置按键映射，不能用于控制游戏！请先在下方「按键映射」中绑定至少一组按键。");
-            warn.setTextSize(14); warn.setTextColor(0xFFFFCC80);
+            warn.setText(tr("注意：此手柄尚未设置按键映射，不能用于控制游戏！请先在下方「按键映射」中绑定至少一组按键。"));
+            warn.setTextSize(14); warn.setTextColor(theme.cText);
             warn.setTypeface(null, android.graphics.Typeface.BOLD);
             warn.setBackgroundColor(0x33FF9800);
             warn.setPadding(dp(10), dp(10), dp(10), dp(10));
@@ -3982,7 +4557,7 @@ public final class MainActivity extends Activity {
         LinearLayout gyroBox = card();
         padDetailGyroView = new TextView(this);
         padDetailGyroView.setTextSize(14); padDetailGyroView.setTextColor(theme.cText);
-        padDetailGyroView.setText("三轴角速度  -  rad/s");
+        padDetailGyroView.setText(tr("三轴角速度  -  rad/s"));
         gyroBox.addView(padDetailGyroView);
         padDetailGyroKey = key;
         startPadGyroWatch(key);
@@ -3991,8 +4566,8 @@ public final class MainActivity extends Activity {
         String bindId = PadPrefs.padBind(this, key);
         PlayerCard bc = bindId.isEmpty() ? null : findCard(bindId);
         TextView cardLine = new TextView(this);
-        cardLine.setText("已绑定玩家档案：" + (bc == null ? "未绑定（按接入顺序）" : bc.name));
-        cardLine.setTextSize(13); cardLine.setTextColor(theme.cAccent);
+        cardLine.setText(tr("已绑定玩家档案：") + (bc == null ? tr("未绑定（按接入顺序）") : bc.name));
+        cardLine.setTextSize(13); cardLine.setTextColor(theme.cText);
         cardLine.setPadding(0, dp(8), 0, dp(2));
         gyroBox.addView(cardLine);
 
@@ -4001,14 +4576,14 @@ public final class MainActivity extends Activity {
         Button bind = button("绑定玩家档案");
         Button keymap = button("按键映射");
         Button del = button("删除此手柄设置");
-        Button back = button("返回");
+        Button back = settingBack();
         root.addView(rename); root.addView(bind); root.addView(keymap); root.addView(del); root.addView(back);
         rename.setOnClickListener(v -> editPadRemark(key));
         bind.setOnClickListener(v -> editPadBind(key));
         keymap.setOnClickListener(v -> openPadKeyMap(key));
         del.setOnClickListener(v -> {
             PadPrefs.deletePad(this, key);
-            Toast.makeText(this, "已删除该手柄的昵称/绑卡/按键设置", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("已删除该手柄的昵称/绑卡/按键设置"), Toast.LENGTH_SHORT).show();
             padBluetoothScreen();
         });
         back.setOnClickListener(v -> { stopPadGyroWatch(); padBluetoothScreen(); });
@@ -4016,14 +4591,18 @@ public final class MainActivity extends Activity {
         focusNextFrame(rename);
     }
 
-    /** 改手柄昵称（备注）。系统弹窗内输入框文字不写死颜色，跟随系统主题（用户12-07要求）。 */
+    /** 手柄备注输入框使用应用弹窗的配色。 */
     private void editPadRemark(final String key) {
         final EditText et = new EditText(this);
         et.setText(PadPrefs.padRemark(this, key));
-        et.setHint("如 客厅手柄 / P1");
+        et.setHint(tr("如 客厅手柄 / P1"));
+        int foreground = readableOn(theme.cPanel);
+        et.setTextColor(foreground);
+        et.setHintTextColor(withAlpha(foreground, 178));
+        et.setBackgroundTintList(android.content.res.ColorStateList.valueOf(withAlpha(foreground, 160)));
         et.setSingleLine(true);
         et.setFocusableInTouchMode(true);
-        gameDialog("手柄备注昵称", "输入手柄备注名称（触屏点击输入框后输入）。", et,
+        gameDialog(tr("手柄备注昵称"), tr("输入手柄备注名称（触屏点击输入框后输入）。"), et,
                 new String[]{"保存", "取消"},
                 new Runnable[]{
                         () -> { PadPrefs.setPadRemark(this, key, et.getText().toString().trim()); padDetailScreen(key); },
@@ -4061,7 +4640,7 @@ public final class MainActivity extends Activity {
         android.widget.ScrollView pickScroll = new android.widget.ScrollView(this);
         pickScroll.addView(pickList);
         applyTouchFocusTree(pickScroll);
-        gameDialog("给手柄绑定玩家档案", "点选要绑定的玩家档案，再按「保存」。", pickScroll,
+        gameDialog(tr("给手柄绑定玩家档案"), tr("点选要绑定的玩家档案，再按「保存」。"), pickScroll,
                 new String[]{"保存", "取消"},
                 new Runnable[]{
                         () -> { PadPrefs.setPadBind(this, key, ids[pick[0]]); refreshLocalPadBinds(); padDetailScreen(key); },
@@ -4077,12 +4656,12 @@ public final class MainActivity extends Activity {
         padKeyTargetKey = key;
         padKeyAction = -1;
         screen("按键映射 · " + PadPrefs.padRemark(this, key));
-        status.setText("点动作后按手柄上的键绑定，同一动作只存一个键；点「清除」清空。3 秒无操作自动退出学习。");
+        status.setText(tr("点动作后按手柄上的键绑定，同一动作只存一个键；点「清除」清空。3 秒无操作自动退出学习。"));
 
         section("实时按键监视");
         padKeyWatchView = new TextView(this);
-        padKeyWatchView.setTextSize(13); padKeyWatchView.setTextColor(theme.cAccent);
-        padKeyWatchView.setText("等待按键…（按一下手柄上的键）");
+        padKeyWatchView.setTextSize(13); padKeyWatchView.setTextColor(theme.cText);
+        padKeyWatchView.setText(tr("等待按键…（按一下手柄上的键）"));
         card().addView(padKeyWatchView);
         ui.removeCallbacks(padKeyWatchTick); ui.post(padKeyWatchTick);
 
@@ -4090,7 +4669,7 @@ public final class MainActivity extends Activity {
         LinearLayout box = card();
         redrawPadKeyMap(box, key);
         Button clear = button("清除全部绑定");
-        Button back = button("返回");
+        Button back = settingBack();
         root.addView(clear); root.addView(back);
         clear.setOnClickListener(v -> { PadPrefs.clearMap(this, key); redrawPadKeyMap(box, key); });
         back.setOnClickListener(v -> { padKeyLearning = false; padKeyAction = -1; padDetailScreen(key); });
@@ -4199,7 +4778,7 @@ public final class MainActivity extends Activity {
             }
             @Override public void onConnected(String name) {
                 ui.post(() -> {
-                    Toast.makeText(MainActivity.this, "心率设备已连接：" + name, Toast.LENGTH_SHORT).show();
+                    Toast.makeText(MainActivity.this, tr("心率设备已连接：") + name, Toast.LENGTH_SHORT).show();
                     hrFoundName = name;
                     refreshHrStatusText();
                 });
@@ -4224,7 +4803,7 @@ public final class MainActivity extends Activity {
                 ui.post(() -> { liveHeartRate = 0; hrFoundName = ""; refreshHrStatusText(); });
             }
             @Override public void onError(String msg) {
-                ui.post(() -> { Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show(); refreshHrStatusText(); });
+                ui.post(() -> { Toast.makeText(MainActivity.this, tr(msg), Toast.LENGTH_LONG).show(); refreshHrStatusText(); });
             }
         });
         bleHr.startScan();
@@ -4270,24 +4849,26 @@ public final class MainActivity extends Activity {
         atHome = true; inSettingsSub = true; inPadKeyMap = false;
         stopPadGyroWatch();
         screen("心率广播");
-        status.setText("手环开启「心率广播」后扫描连接，心率实时用于燃脂计算");
+        status.setText(tr("手环开启「心率广播」后扫描连接，心率实时用于燃脂计算"));
         LinearLayout box = card();
-        hrStatusText = new TextView(this);
-        hrStatusText.setTextSize(16);
-        hrStatusText.setTextColor(theme.cAccent);
+        hrStatusText=text("",16);
         box.addView(hrStatusText);
 
         Button scanBtn = button("开始扫描连接手环");
         Button discBtn = button("断开心率");
-        Button back = button("返回");
+        Button back = settingBack();
         root.addView(scanBtn); root.addView(discBtn); root.addView(back);
         scanBtn.setOnClickListener(v -> withBtPermission(() -> connectBleHr()));
         discBtn.setOnClickListener(v -> {
             disconnectBleHr();
-            Toast.makeText(this, "心率设备已断开", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("心率设备已断开"), Toast.LENGTH_SHORT).show();
             refreshHrStatusText();
         });
-        back.setOnClickListener(v -> { ui.removeCallbacks(hrTick); padBluetoothScreen(); });
+        back.setOnClickListener(v -> {
+            ui.removeCallbacks(hrTick);
+            if (PhoneModeHomeActivity.HEART.equals(phoneHomeDestination)) preferredHome();
+            else motionSettingsMenu();
+        });
         ui.removeCallbacks(hrTick); ui.post(hrTick);
         refreshHrStatusText();
         focusNextFrame(scanBtn);
@@ -4304,36 +4885,136 @@ public final class MainActivity extends Activity {
     }
 
     private boolean inEndpointSettings;
-    private void onlineMenu() {
-        atHome = true; inSettingsSub = true; inEndpointSettings = false;
+    private boolean relayFromHome;
+    private TextView relayMenuDetails;
+    private Button renewRelay;
+    private void refreshRelayMenu(){
+        if(relayMenuDetails==null)return;
+        boolean show=Online.ready();
+        relayMenuDetails.setVisibility(show?View.VISIBLE:View.GONE);
+        if(renewRelay!=null)renewRelay.setVisibility(show?View.VISIBLE:View.GONE);
+        if(!show){relayMenuDetails.setText("");return;}
+        String code=webRelayClient!=null&&webRelayClient.isConnected()?webRelayClient.getCode():"";
+        String detail=code==null||code.isEmpty()?tr("正在获取编号…"):tr("输入编号")+"  "+code;
+        relayMenuDetails.setText(Online.page+"      "+detail);
+    }
+    private void onlineMenu(){
+        atHome=true;inSettingsSub=true;inEndpointSettings=false;inWebMotionScan=false;
+        relayMenuDetails=null;renewRelay=null;
         screen("设置 · 联机功能");
-        status.setText(Online.base.isEmpty() ? "未设置成绩和 PK 接口" : "成绩和 PK 接口已设置");
-        Button api = button("接口设置");
-        root.addView(api); onlineRoot = api;
-        api.setOnClickListener(v -> endpointSettings());
-        if (Online.allowed) {
-            Button toggle = button("畅快连   " + (Online.enabled ? "开" : "关"));
-            root.addView(toggle);
-            toggle.setOnClickListener(v -> {
-                Online.toggle(!Online.enabled); restartRelay();
-                if (Online.enabled && Online.relay.isEmpty()) endpointSettings(); else onlineMenu();
-            });
-            if (Online.ready()) {
-                Button web = button("网页体感");
-                web.setOnClickListener(v -> webMotionScanScreen());
-                root.addView(web);
-            }
+        onlineRoot=root;
+        status.setText(tr(!BuildConfig.PUBLIC_EDITION?"联网接口已预设":Online.base.isEmpty()?"联网接口未设置":"联网接口已设置"));
+        View first=null;
+        if(BuildConfig.PUBLIC_EDITION){
+            Button api=button("接口设置");root.addView(api);first=api;
+            api.setOnClickListener(v->endpointSettings());
         }
-        Button back = button("返回设置");
-        root.addView(back);
-        back.setOnClickListener(v -> settingsMenu());
-        focusNextFrame(api);
+        if(Online.allowed){
+            LinearLayout toggle=new LinearLayout(this);
+            toggle.setGravity(Gravity.CENTER_VERTICAL);toggle.setBaselineAligned(false);
+            toggle.setFocusable(true);toggle.setClickable(true);toggle.setMinimumHeight(dp(48));
+            toggle.setPadding(dp(18),dp(8),dp(18),dp(8));
+            TextView label=text(tr("畅快连")+"    "+tr(Online.enabled?"开":"关"),17);
+            label.setTypeface(null,android.graphics.Typeface.BOLD);
+            relayMenuDetails=text("",15);relayMenuDetails.setGravity(Gravity.RIGHT|Gravity.CENTER_VERTICAL);
+            TextView detail=relayMenuDetails;
+            toggle.addView(label);toggle.addView(detail,new LinearLayout.LayoutParams(0,-2,1));
+            android.graphics.drawable.StateListDrawable bg=new android.graphics.drawable.StateListDrawable();
+            bg.addState(new int[]{android.R.attr.state_pressed},menuSurface(theme.cPressed,theme.cText));
+            bg.addState(new int[]{android.R.attr.state_focused},menuSurface(theme.cFocus,withAlpha(theme.cText,130)));
+            bg.addState(new int[0],menuSurface(withAlpha(theme.cPanel,228),withAlpha(theme.cText,42)));
+            toggle.setBackground(bg);
+            toggle.setOnFocusChangeListener((v,focused)->{
+                int fg=focused?readableOn(theme.cFocus):theme.cText;label.setTextColor(fg);detail.setTextColor(fg);
+            });
+            root.addView(toggle,new LinearLayout.LayoutParams(-1,-2){{bottomMargin=dp(6);}});
+            if(first==null||Online.ready())first=toggle;
+            toggle.setOnClickListener(v->{
+                if(!Online.enabled&&(Online.relay.isEmpty()||Online.page.isEmpty())){
+                    if(BuildConfig.PUBLIC_EDITION)endpointSettings();
+                    else status.setText(tr("畅快连服务暂不可用"));
+                    return;
+                }
+                Online.toggle(!Online.enabled);restartRelay();
+                label.setText(tr("畅快连")+"    "+tr(Online.enabled?"开":"关"));
+                refreshRelayMenu();
+            });
+            renewRelay=button("更换畅快连号码");renewRelay.setTag("footerAction");root.addView(renewRelay);
+            renewRelay.setOnClickListener(v->{
+                if(!Online.ready())return;
+                if(webRelayClient!=null)webRelayClient.regenerateCode();else ensureWebRelay();
+                updateRelayCodeViews();
+            });
+            if(Online.ready())ensureWebRelay();
+            refreshRelayMenu();
+        }
+        if(roomClient!=null&&roomClient.isInRoom()){
+            Button leave=button(roomClient.isHost?"解散房间":"退出房间",this::roomExitFlow);
+            root.addView(leave);if(first==null)first=leave;
+        }else{
+            Button create=button("开房间",()->{if(Online.base.isEmpty()){status.setText(tr("联网接口未设置"));return;}initRoom();roomCreateFlow();});
+            Button join=button("加入房间",()->{if(Online.base.isEmpty()){status.setText(tr("联网接口未设置"));return;}roomNumberScreen();});
+            root.addView(create);root.addView(join);if(first==null)first=create;
+        }
+        Button back=settingBack();
+        root.addView(back);back.setOnClickListener(v->{if(relayFromHome){relayFromHome=false;workoutHomeScreen();}else settingsMenu();});
+        focusNextFrame(first==null?back:first);
     }
 
+    private void roomNumberScreen(){
+        inSettingsSub=true;screen("加入房间");
+        final StringBuilder digits=new StringBuilder();
+        status.setGravity(Gravity.CENTER);
+        Runnable paint=()->{
+            StringBuilder cells=new StringBuilder();
+            for(int i=0;i<6;i++)cells.append(i<digits.length()?digits.charAt(i):'＿').append("   ");
+            status.setText(cells.toString().trim());status.setTextSize(25);
+        };
+        paint.run();
+        LinearLayout keypad=new LinearLayout(this);keypad.setOrientation(LinearLayout.VERTICAL);
+        int width=Math.min(dp(448),getResources().getDisplayMetrics().widthPixels-dp(64));
+        root.addView(keypad,new LinearLayout.LayoutParams(width,-2){{gravity=Gravity.CENTER_HORIZONTAL;}});
+        Button first=null;
+        for(int y=0;y<4;y++){
+            LinearLayout row=new LinearLayout(this);row.setBaselineAligned(false);keypad.addView(row);
+            for(int x=0;x<3;x++){
+                final int n=y*3+x+1;
+                Button key=button(n==10?"删除":n==12?"确认":String.valueOf(n==11?0:n));
+                if(first==null)first=key;
+                LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(46),1);
+                row.addView(key,lp);styleOption(key);key.setGravity(Gravity.CENTER);
+                lp.setMargins(dp(7),dp(6),dp(7),dp(6));key.setLayoutParams(lp);
+                key.setPadding(dp(4),0,dp(4),0);
+                if(n==10||n==12){
+                    boolean ok=n==12;
+                    int color=ok?0xFF087747:0xFFBD2541;
+                    android.graphics.drawable.StateListDrawable keys=new android.graphics.drawable.StateListDrawable();
+                    keys.addState(new int[]{android.R.attr.state_pressed},menuSurface(ok?0xFF045934:0xFF961931,Color.WHITE));
+                    android.graphics.drawable.GradientDrawable focus=menuSurface(ok?0xFF008951:0xFFDA2949,Color.WHITE);
+                    focus.setStroke(dp(3),Color.WHITE);
+                    keys.addState(new int[]{android.R.attr.state_focused},focus);
+                    keys.addState(new int[0],menuSurface(color,0x55FFFFFF));
+                    key.setBackground(keys);key.setTextColor(Color.WHITE);
+                }
+                key.setOnClickListener(v->{
+                    if(n==12){
+                        if(digits.length()!=6){Toast.makeText(this,tr("请输入六位房间号"),Toast.LENGTH_SHORT).show();return;}
+                        initRoom();roomJoinFlow(digits.toString());return;
+                    }
+                    if(n==10){if(digits.length()>0)digits.deleteCharAt(digits.length()-1);}
+                    else if(digits.length()<6)digits.append(n==11?0:n);
+                    paint.run();
+                });
+            }
+        }
+        Button back=settingBack();root.addView(back);back.setOnClickListener(v->onlineMenu());
+        focusNextFrame(first);
+    }
     private void endpointSettings() {
+        if(!BuildConfig.PUBLIC_EDITION){onlineMenu();return;}
         atHome = true; inSettingsSub = true; inEndpointSettings = true;
         screen("联机功能 · 接口设置");
-        status.setText("仅填写可信服务地址。密钥留空保留当前值，更换地址需重新填写。");
+        status.setText(tr("仅填写可信服务地址。密钥留空保留当前值，更换地址需重新填写。"));
         EditText api = field("https://", Online.base, false);
         EditText key = field(Online.hasKey() ? "已配置 · 输入新密钥可替换" : "输入 API 密钥", "", true);
         key.setSaveEnabled(false);
@@ -4345,18 +5026,18 @@ public final class MainActivity extends Activity {
             root.addView(text("畅快连中继 · WSS",14)); root.addView(ws);
             root.addView(text("网页体感地址 · HTTPS",14)); root.addView(page);
         }
-        Button save = button("保存"), reset = button("恢复本版本默认设置"), back = button("返回");
-        root.addView(save); root.addView(reset); root.addView(back);
+        Button save = button("保存"), reset = button("恢复本版本默认设置"), back = settingBack();
+        save.setTag("footerAction");reset.setTag("footerAction");root.addView(save); root.addView(reset); root.addView(back);
         enableScreenScroll();
         focusNextFrame(api);
         save.setOnClickListener(v -> {
             try {
                 Online.save(this,api.getText().toString().trim(),key.getText().toString().trim(),
                     ws.getText().toString().trim(),page.getText().toString().trim());
-            } catch (IllegalArgumentException bad) { status.setText("请检查地址协议、密钥和成对填写的中继及网页地址，地址不要带查询参数。"); return; }
-            catch (Exception failure) { status.setText("本机无法保存密钥，请检查系统密钥存储。"); return; }
+            } catch (IllegalArgumentException bad) { status.setText(tr("请检查地址协议、密钥和成对填写的中继及网页地址，地址不要带查询参数。")); return; }
+            catch (Exception failure) { status.setText(tr("本机无法保存密钥，请检查系统密钥存储。")); return; }
             key.setText(""); restartRelay();
-            Toast.makeText(this,"接口设置已保存",Toast.LENGTH_SHORT).show();
+            Toast.makeText(this,tr("接口设置已保存"),Toast.LENGTH_SHORT).show();
             onlineMenu();
         });
         reset.setOnClickListener(v -> {
@@ -4366,8 +5047,816 @@ public final class MainActivity extends Activity {
         back.setOnClickListener(v -> onlineMenu());
     }
 
+    private android.graphics.drawable.GradientDrawable menuSurface(int color,int rim){
+        android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable();
+        bg.setCornerRadius(dp(13));bg.setColor(color);bg.setStroke(Math.max(1,dp(1)),rim);
+        return bg;
+    }
+    private View menuSymbol(final String id){
+        return new View(this){
+            private final Paint ink=new Paint(Paint.ANTI_ALIAS_FLAG);
+            private void path(Canvas c,float... pts){
+                android.graphics.Path p=new android.graphics.Path();
+                p.moveTo(pts[0],pts[1]);
+                for(int k=2;k<pts.length;k+=2)p.lineTo(pts[k],pts[k+1]);
+                c.drawPath(p,ink);
+            }
+            @Override protected void onDraw(Canvas c){
+                super.onDraw(c);c.save();
+                c.scale(getWidth()/24f,getHeight()/24f);
+                ink.setStyle(Paint.Style.STROKE);ink.setStrokeCap(Paint.Cap.ROUND);ink.setStrokeJoin(Paint.Join.ROUND);
+                ink.setStrokeWidth(1.8f);ink.setColor(isSelected()?readableOn(theme.cFocus):
+                        ("退出游戏".equals(id)||"清除数据".equals(id))?0xffff839a:theme.cText);
+                switch(id){
+                case "文件设置":path(c,2,6,2,19,22,19,22,7,12,7,9,4,2,4,2,6);path(c,2,10,22,10);break;
+                case "解码设置":c.drawRoundRect(new android.graphics.RectF(2,4,22,20),3,3,ink);path(c,10,8,16,12,10,16,10,8);break;
+                case "界面设置":path(c,3,6,7,6);path(c,13,6,21,6);c.drawCircle(10,6,2.6f,ink);path(c,3,17,12,17);path(c,18,17,21,17);c.drawCircle(15,17,2.6f,ink);break;
+                case "联机功能":c.drawCircle(12,12,9,ink);c.drawOval(new android.graphics.RectF(8,3,16,21),ink);path(c,3,12,21,12);break;
+                case "体感心率":case "心率广播":path(c,2,12,6,12,10,3,14,21,18,12,22,12);break;
+                case "手机体感":c.drawRoundRect(new RectF(6,2,18,22),2.5f,2.5f,ink);path(c,10,5,14,5);path(c,10,19,14,19);break;
+                case "摄像头体感":c.drawRoundRect(new RectF(2,7,22,20),3,3,ink);c.drawCircle(12,13.5f,4,ink);path(c,7,7,9,4,15,4,17,7);break;
+                case "体感手柄接入":c.drawRoundRect(new RectF(3,3,10,21),3,3,ink);c.drawRoundRect(new RectF(14,3,21,21),3,3,ink);c.drawCircle(6.5f,8,1.3f,ink);c.drawCircle(17.5f,16,1.3f,ink);break;
+                case "玩家档案":c.drawCircle(12,7,4,ink);c.drawArc(new android.graphics.RectF(4,14,20,27),180,180,false,ink);break;
+                case "崩溃日志":c.drawRoundRect(new android.graphics.RectF(5,2,19,22),2,2,ink);path(c,9,7,15,7);path(c,9,12,15,12);path(c,9,17,12,17);break;
+                case "清除数据":path(c,3,6,21,6);path(c,9,3,15,3);path(c,5,6,7,21,17,21,19,6);path(c,10,10,10,17);path(c,14,10,14,17);break;
+                case "返回游戏":path(c,9,4,3,10,9,16);path(c,3,10,15,10,19,12,21,16,21,20);break;
+                case "退出游戏":path(c,12,2,12,11);c.drawArc(new android.graphics.RectF(3,3,21,21),-55,290,false,ink);break;
+                default:path(c,9,5,16,12,9,19);
+                }
+                c.restore();
+            }
+        };
+    }
+    private View settingsRow(String label,String help){
+        return settingsRow(label,help,true);
+    }
+
+    private View settingsRow(String label,String help,boolean interactive){
+        LinearLayout row=new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);row.setBaselineAligned(false);
+        row.setFocusable(interactive);row.setClickable(interactive);
+        row.setPadding(dp(19),dp(5),dp(18),dp(5));
+        row.setMinimumHeight(dp(44));
+        android.graphics.drawable.StateListDrawable bg=new android.graphics.drawable.StateListDrawable();
+        bg.addState(new int[]{android.R.attr.state_pressed},menuSurface(theme.cPressed,theme.cText));
+        bg.addState(new int[]{android.R.attr.state_focused},menuSurface(theme.cFocus,withAlpha(readableOn(theme.cFocus),145)));
+        bg.addState(new int[0],menuSurface(withAlpha(theme.cPanel,230),withAlpha(theme.cText,35)));
+        row.setBackground(bg);
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2,1f);
+        lp.bottomMargin=dp(7);row.setLayoutParams(lp);
+        View icon=menuSymbol(label),arrow=menuSymbol("arrow");
+        TextView title=text(tr(label),theme.strings==null?20:17),desc=text(tr(help),14);
+        title.setTypeface(null,android.graphics.Typeface.BOLD);
+        title.setTextColor(theme.cText);desc.setTextColor(theme.cText);
+        row.addView(icon,new LinearLayout.LayoutParams(dp(23),dp(23)){{rightMargin=dp(16);}});
+        row.addView(title,new LinearLayout.LayoutParams(0,-2,0.24f));
+        row.addView(desc,new LinearLayout.LayoutParams(0,-2,0.76f));
+        arrow.setAlpha(.45f);
+        if(!interactive)arrow.setVisibility(View.INVISIBLE);
+        row.addView(arrow,new LinearLayout.LayoutParams(dp(16),dp(16)));
+        row.setOnFocusChangeListener((v,focused)->{
+            int fg=readableOn(theme.cFocus);
+            title.setTextColor(focused?fg:theme.cText);
+            desc.setTextColor(focused?fg:theme.cText);
+            icon.setSelected(focused);arrow.setSelected(focused);icon.invalidate();arrow.invalidate();
+            arrow.setAlpha(focused?1f:.45f);
+            arrow.animate().translationX(focused?dp(4):0).setDuration(120).start();
+        });
+        return row;
+    }
+
+    private boolean cameraDotsInGame;
+    private PoseAvatarView cameraAvatarPreset;
+    private float[][] currentCameraFigurePoints, renderedCameraFigurePoints;
+    private final SharedPreferences.OnSharedPreferenceChangeListener hudStyleChanged=(prefs,key)->{
+        if(cameraAvatarPreset!=null && (key==null||"skin".equals(key)||"trail".equals(key))){
+            cameraAvatarPreset.reloadSettings();
+            renderedCameraFigurePoints=null;
+        }
+    };
+    private void updateCameraFigure(float[][] points){
+        currentCameraFigurePoints=points;
+    }
+
+    private void drawCameraFigure(Canvas canvas,float left,float top,float width,float height,int color,boolean gameHudDrawing){
+        int w=Math.max(1,Math.round(width)),h=Math.max(1,Math.round(height));
+        if(cameraAvatarPreset.getWidth()!=w||cameraAvatarPreset.getHeight()!=h){
+            cameraAvatarPreset.layout(0,0,w,h);
+            cameraAvatarPreset.clearPose();
+            renderedCameraFigurePoints=null;
+        }
+        PoseAvatarView preview=gameHudDrawing && cameraPlayerPid!=LOCAL_CAMERA_PID
+                ? com.isdd.dancephone.CameraPoseActivity.previewFor(cameraSessionToken):null;
+        cameraAvatarPreset.setGameHud(gameHudDrawing);
+        cameraAvatarPreset.mirrorPreview(preview);
+        if(preview!=null)renderedCameraFigurePoints=null;
+        else if(currentCameraFigurePoints!=renderedCameraFigurePoints){
+            renderedCameraFigurePoints=currentCameraFigurePoints;
+            if(currentCameraFigurePoints==null)cameraAvatarPreset.clearPose();
+            else cameraAvatarPreset.updatePoints(currentCameraFigurePoints);
+        }
+        if(preview==null&&currentCameraFigurePoints==null)return;
+        int checkpoint=canvas.save();
+        try{
+            canvas.translate(left,top);
+            if(!gameHudDrawing)canvas.clipRect(0,0,w,h);
+            cameraAvatarPreset.setHudTint(color);
+            cameraAvatarPreset.draw(canvas);
+        }finally{canvas.restoreToCount(checkpoint);}
+    }
+
+    private void localCameraSettings(){
+        atHome=true;inSettingsSub=true;
+        screen("摄像头体感");
+        status.setText(tr("平板镜头仅支持单人。请站在镜头前，保持全身入镜。"));
+        Button start=button(localCamera==null?"开启本机视频":"停止本机视频",()->{
+            if(localCamera==null){
+                workoutHomeScreen();
+                toggleLocalCamera();
+            }else{endCameraSession(true);localCameraSettings();}
+        });
+        Button dots=button("歌词上方显示视频捕捉",()->{
+            cameraDotsInGame=!cameraDotsInGame;
+            getSharedPreferences("local_camera",0).edit().putBoolean("game_dots",cameraDotsInGame).apply();
+            localCameraSettings();
+        });
+        dots.setText(tr("歌词上方显示视频捕捉")+" · "+tr(cameraDotsInGame?"开":"关"));
+        root.addView(start);
+        root.addView(dots);
+        Button style=button(tr("人物样式")+" · "+tr(PoseAvatarView.selectedStyleLabel(this)));
+        style.setOnClickListener(v->cameraStyleSettings());
+        root.addView(style);
+        Button back=settingBack();
+        back.setOnClickListener(v->motionSettingsMenu());
+        root.addView(back);
+    }
+
+    private void cameraStyleSettings(){
+        inSettingsSub=true;
+        screen("摄像头体感 · 人物样式");
+        root.setTag("videoPoseStyle");
+        status.setVisibility(View.GONE);
+
+        String[] labels=PoseAvatarView.styleLabels();
+        int[] selected={PoseAvatarView.selectedStyle(this)};
+        boolean[] trail={PoseAvatarView.rightHandTrail(this)};
+        PoseAvatarView preview=PoseAvatarView.createSettingsPreview(this,selected[0]);
+
+        LinearLayout panes=new LinearLayout(this);
+        ScrollView optionScroll=new ScrollView(this);
+        optionScroll.setVerticalScrollBarEnabled(false);
+        LinearLayout options=new LinearLayout(this);
+        options.setOrientation(LinearLayout.VERTICAL);
+        optionScroll.addView(options,new ScrollView.LayoutParams(-1,-2));
+        panes.addView(optionScroll,new LinearLayout.LayoutParams(0,-1,1f));
+        LinearLayout.LayoutParams previewArea=new LinearLayout.LayoutParams(0,-1,1.7f);
+        previewArea.leftMargin=dp(16);
+        panes.addView(preview,previewArea);
+        root.addView(panes,new LinearLayout.LayoutParams(-1,0,1f));
+
+        Button[] styleButtons=new Button[labels.length];
+        Button trailButton=button("");
+        Runnable refresh=()->{
+            for(int i=0;i<labels.length;i++)
+                styleButtons[i].setText((selected[0]==i?"● ":"○ ")+tr(labels[i]));
+            trailButton.setText(tr("右手光带")+" · "+tr(trail[0]?"开":"关"));
+            preview.updateSettingsPreview(selected[0],trail[0]);
+        };
+        for(int i=0;i<labels.length;i++){
+            int style=i;
+            Button choice=button("");
+            styleButtons[i]=choice;
+            options.addView(choice,new LinearLayout.LayoutParams(-1,-2));
+            styleOption(choice);
+            choice.setOnClickListener(v->{selected[0]=style;refresh.run();});
+        }
+        options.addView(trailButton,new LinearLayout.LayoutParams(-1,-2));
+        styleOption(trailButton);
+        trailButton.setOnClickListener(v->{trail[0]=!trail[0];refresh.run();});
+        refresh.run();
+
+        Button save=button("保存");
+        save.setTag("footerAction");
+        save.setOnClickListener(v->{
+            PoseAvatarView.saveStyle(this,selected[0],trail[0]);
+            cameraAvatarPreset.reloadSettings();
+            renderedCameraFigurePoints=null;
+            updateCameraFigure(currentCameraFigurePoints);
+            localCameraSettings();
+        });
+        Button back=settingBack();
+        back.setOnClickListener(v->localCameraSettings());
+        root.addView(save);
+        root.addView(back);
+        focusNextFrame(styleButtons[selected[0]]);
+    }
+
+    private static final int CAST_MIC_PERMISSION = 764;
+    private android.hardware.display.DisplayManager castDisplays;
+    private android.media.AudioManager castAudioManager;
+    private android.media.MediaRouter castRouter;
+    private PadGamePresentation castPresentation;
+    private boolean castSettingsOpen;
+    private boolean motionSettingsFromCast;
+    private Button castCameraToggle;
+    private boolean dispatchingRemoteKey;
+    private TextView castDisplayStatus;
+    private TextView castModeStatus;
+    private Button[] castModeButtons;
+    private Button castBoundaryTest;
+    private static final int[] CAST_OUTPUT_HEIGHTS = {0, 720, 1080};
+    private int castRequestedHeight;
+    private long castModeRequestedAt;
+    private int castMeasuredModeId = -1;
+    private TextView castAudioStatus;
+    private TextView castDeviceStatus;
+    private CastAudioCalibration castCalibration;
+    private CastSyncPanel castSyncPanel;
+    private int castVideoDelayMs=-1,castRoundSyncMs,castClockStartMs,castHudOffsetMs;
+    private long castVideoReleaseAt;
+    private int castAudioDelayMs;
+    private boolean hasCastLens(){
+        try{return getSystemService(android.hardware.camera2.CameraManager.class).getCameraIdList().length>0;}
+        catch(Exception ignored){return getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY);}
+    }
+    private volatile int castRoundAudioDelayMs;
+    private volatile boolean castRound;
+    private int roundVideoLag=-1;
+    private final CastClock castClock=new CastClock();
+    private boolean videoMaster(){return castRound && roundVideoLag>=0 && exoPlayer!=null;}
+    private int videoSongMs(){return (int)Math.max(0,exoPlayer.getCurrentPosition()-videoOffsetMs);}
+    private void syncCastMusic(long now,int videoMs,int musicMs){
+        if(!videoMaster()||!exoPlayer.isPlaying()||playPaused||videoBufferingPausedAudio)return;
+        float rate=castClock.update(now,videoMs,musicMs,castHudOffsetMs);
+        if(Float.isNaN(rate))return;
+        try{
+            audio.rate(rate);
+            Log.i(TAG,"CAST FOLLOW v="+videoMs+" a="+musicMs+" targetOffset="+castHudOffsetMs+" speed="+rate);
+        }catch(RuntimeException e){castClock.disabled=true;Log.w(TAG,"Cast audio rate unsupported",e);}
+    }
+    private String castMeasurementStatus = "尚未校准";
+    private String castOutputSignature = "";
+    private boolean castNeedsCalibration;
+    private boolean returnAfterCastCalibration;
+    private boolean castMicRequested;
+    private boolean phoneCalibrationBusy(){
+        return phoneCastPanel!=null && returnAfterCastCalibration && (castCalibration!=null || castMicRequested);
+    }
+    private int castRestoreDisplayId = -1;
+
+    private final Runnable castCenterTick = new Runnable() {
+        @Override public void run() {
+            if(castPresentation!=null && phoneCastPanel!=null){
+                if(castNeedsCalibration)requestCastCalibration(false);
+                if(!phoneHomeOpen)refreshCastStatus();
+                ui.postDelayed(this,1000);
+                return;
+            }
+            if (castPresentation == null || castDeviceStatus == null || !castDeviceStatus.isAttachedToWindow()) return;
+            String phone = motionServer != null && motionServer.hasClient() ? "已连接" : "未连接";
+            String ip = phoneMode()?null:CrashLogServer.localIp(MainActivity.this);
+            castDeviceStatus.setText(tr("手机体感") + " · " + tr(phone)
+                    + (ip == null || ip.isEmpty() ? "" : " · " + ip)
+                    + "\n" + tr("摄像头体感") + " · " + tr(cameraSessionToken != 0 ? "已连接" : "未连接")
+                    + "    " + tr("体感手柄接入") + " · " + motion.listPads().size()
+                    + "    " + tr("心率广播") + " · " + tr(bleHr != null && bleHr.isConnected() ? "已连接" : "未连接"));
+            if (castAudioStatus != null) refreshCastStatus();
+            if (castNeedsCalibration) requestCastCalibration(false);
+            ui.postDelayed(this, 500);
+        }
+    };
+
+    private final android.hardware.display.DisplayManager.DisplayListener castDisplayListener =
+            new android.hardware.display.DisplayManager.DisplayListener() {
+        @Override public void onDisplayAdded(int id) { refreshCastDisplay(); }
+        @Override public void onDisplayChanged(int id) { refreshCastDisplay(); }
+        @Override public void onDisplayRemoved(int id) { refreshCastDisplay(); }
+    };
+
+    private final android.media.AudioDeviceCallback castAudioDevices = new android.media.AudioDeviceCallback() {
+        @Override public void onAudioDevicesAdded(android.media.AudioDeviceInfo[] devices) { refreshCastAudioRoute(); }
+        @Override public void onAudioDevicesRemoved(android.media.AudioDeviceInfo[] devices) { refreshCastAudioRoute(); }
+    };
+
+    private final android.media.MediaRouter.SimpleCallback castRouteListener = new android.media.MediaRouter.SimpleCallback() {
+        @Override public void onRouteSelected(android.media.MediaRouter router, int type, android.media.MediaRouter.RouteInfo info) {
+            refreshCastAudioRoute();
+        }
+        @Override public void onRouteChanged(android.media.MediaRouter router, android.media.MediaRouter.RouteInfo info) {
+            refreshCastAudioRoute();
+        }
+    };
+
+    private void registerCastDisplays() {
+        castDisplays = getSystemService(android.hardware.display.DisplayManager.class);
+        castAudioManager = getSystemService(android.media.AudioManager.class);
+        castRouter = getSystemService(android.media.MediaRouter.class);
+        if (castDisplays != null) castDisplays.registerDisplayListener(castDisplayListener, ui);
+        if (castAudioManager != null) castAudioManager.registerAudioDeviceCallback(castAudioDevices, ui);
+        if (castRouter != null) castRouter.addCallback(android.media.MediaRouter.ROUTE_TYPE_LIVE_AUDIO
+                | android.media.MediaRouter.ROUTE_TYPE_LIVE_VIDEO, castRouteListener);
+    }
+
+    private android.view.Display availableCastDisplay() {
+        if (castDisplays == null) return null;
+        for (android.view.Display display : castDisplays.getDisplays(
+                android.hardware.display.DisplayManager.DISPLAY_CATEGORY_PRESENTATION)) {
+            if (display.isValid() && display.getDisplayId() != android.view.Display.DEFAULT_DISPLAY
+                    && (display.getFlags() & android.view.Display.FLAG_PRIVATE) == 0) return display;
+        }
+        return null;
+    }
+
+    private void refreshCastDisplay() {
+        if (castPresentation != null && !castPresentation.getDisplay().isValid()) {
+            stopIndependentCast();
+            return;
+        }
+        if (castPresentation != null) {
+            android.view.Display display = castPresentation.getDisplay();
+            int modeId = display.getMode().getModeId();
+            if (modeId != castMeasuredModeId) {
+                stopCastCalibration();
+                castMeasuredModeId = modeId;
+                castScaledRes = scaledResources(display, true);
+                if (!castSettingsOpen && castSettingsAvailable() && cameraSessionToken == 0)
+                    workoutHomeScreen();
+                refreshCastAudioRoute();
+            }
+        }
+        refreshCastStatus();
+    }
+
+    private void refreshCastStatus() {
+        if(phoneCastPanel!=null&&phoneCastPanel.calibrate!=null){
+            phoneCastPanel.calibrate.setEnabled(castCalibration==null&&!castMicRequested);
+            phoneCastPanel.calibrate.setText(tr(castCalibration!=null?"正在校准，请保持安静":"自动校准音画同步"));
+            phoneCastPanel.back.setEnabled(!phoneCalibrationBusy());
+        }
+        if (castDisplayStatus != null) {
+            android.view.Display display = castPresentation == null ? availableCastDisplay() : castPresentation.getDisplay();
+            if(phoneCastPanel!=null && phoneCastPanel.start!=null)phoneCastPanel.start.setEnabled(display!=null);
+            if (display == null) {
+                castDisplayStatus.setText(tr("系统未提供可用的独立外接屏幕，可继续普通模式。"));
+            } else {
+                android.view.Display.Mode mode = display.getMode();
+                castDisplayStatus.setText(tr(castPresentation == null ? "发现独立外接屏幕" : "独立投屏已连接")
+                        + "\n" + tr("系统实际输出") + "  " + mode.getPhysicalWidth() + " × "
+                        + mode.getPhysicalHeight() + " · " + String.format(Locale.getDefault(), "%.1f Hz", display.getRefreshRate()));
+                if (castPresentation != null && castModeStatus != null) refreshCastModeControls(display, mode);
+            }
+        }
+        if (castAudioStatus != null) {
+            boolean hide=castAudioDelayMs>0&&castCalibration==null&&!castNeedsCalibration;
+            castAudioStatus.setVisibility(hide?View.GONE:View.VISIBLE);
+            castAudioStatus.setText(hide?"":tr(castMeasurementStatus));
+        }
+    }
+
+    private void refreshCastModeControls(android.view.Display display, android.view.Display.Mode current) {
+        boolean canSwitch = castSettingsAvailable() && cameraSessionToken == 0 && castCalibration == null;
+        boolean supports720 = PadGamePresentation.outputMode(display, 720) != null;
+        boolean supports1080 = PadGamePresentation.outputMode(display, 1080) != null;
+        castModeButtons[0].setEnabled(canSwitch);
+        castModeButtons[1].setEnabled(canSwitch && supports720);
+        castModeButtons[2].setEnabled(canSwitch && supports1080);
+        for (int i = 0; i < castModeButtons.length; i++) {
+            int height = CAST_OUTPUT_HEIGHTS[i];
+            castModeButtons[i].setText((castRequestedHeight == height ? "●  " : "")
+                    + (height == 0 ? tr("自动") : height + "p"));
+        }
+        castBoundaryTest.setText(tr(castPresentation.isBoundaryTestVisible() ? "隐藏电视边框测试" : "显示电视边框测试"));
+        if(castCameraToggle!=null)castCameraToggle.setText(tr(localCamera == null ? "开启本机摄像头" : "关闭本机摄像头"));
+        if (castRequestedHeight == 0) {
+            castModeStatus.setText(tr(!supports720 && !supports1080
+                    ? "系统未提供 720p 或 1080p 输出模式" : "使用系统自动选择的输出模式"));
+        } else {
+            boolean applied = current.getPhysicalHeight() == castRequestedHeight
+                    && current.getPhysicalWidth() == castRequestedHeight * 16 / 9;
+            long elapsed = SystemClock.elapsedRealtime() - castModeRequestedAt;
+            castModeStatus.setText(formatLine(tr(applied ? "系统已应用 {0}"
+                    : elapsed < 3000 ? "正在请求 {0}" : "系统未切换到 {0}"), castRequestedHeight + "p"));
+        }
+    }
+
+    private void requestCastOutput(int height) {
+        if (castPresentation == null || !castSettingsAvailable() || cameraSessionToken != 0 || castCalibration != null)
+            return;
+        try {
+            if (castPresentation.requestOutputHeight(height)) {
+                castRequestedHeight = height;
+                castModeRequestedAt = SystemClock.elapsedRealtime();
+            }
+        } catch (RuntimeException failure) {
+            Log.w(TAG, "External display mode request rejected", failure);
+            Toast.makeText(this, tr("系统拒绝切换投屏输出"), Toast.LENGTH_LONG).show();
+        }
+        refreshCastStatus();
+    }
+
+    private void showPhoneCast(){
+        setControlOrientation(true);
+        buildingCastCenter=true;
+        try{
+            boolean connected=castPresentation!=null;
+            PhoneCastPanel panel=new PhoneCastPanel(this,connected,this::tr);
+            phoneCastPanel=panel;
+            castDisplayStatus=panel.display;castAudioStatus=panel.audio;castDeviceStatus=null;
+            castModeStatus=panel.output;castBoundaryTest=panel.boundary;castCameraToggle=null;
+            castModeButtons=connected?panel.modes:null;
+            panel.back.setOnClickListener(v->{returnAfterCastCalibration=false;openPhoneHome(false);});
+            if(!connected){
+                panel.start.setOnClickListener(v->startIndependentCast());
+            }else{
+                for(int i=0;i<panel.modes.length;i++){
+                    final int height=CAST_OUTPUT_HEIGHTS[i];
+                    panel.modes[i].setOnClickListener(v->requestCastOutput(height));
+                }
+                panel.boundary.setOnClickListener(v->{
+                    if(castPresentation==null)return;
+                    castPresentation.setBoundaryTestVisible(!castPresentation.isBoundaryTestVisible());
+                    refreshCastStatus();
+                });
+                panel.calibrate.setOnClickListener(v->requestCastCalibration(true));
+                panel.disconnect.setOnClickListener(v->new android.app.AlertDialog.Builder(this)
+                        .setMessage(tr("确认退出独立投屏？")).setPositiveButton(tr("确认"),(dialog,which)->stopIndependentCast())
+                        .setNegativeButton(tr("取消"),null).show());
+            }
+            super.setContentView(panel);
+            refreshCastStatus();
+            ui.removeCallbacks(castCenterTick);
+            if(connected)ui.post(castCenterTick);
+        }finally{buildingCastCenter=false;}
+    }
+
+    private void castSetupScreen() {
+        if(phoneMode()){showPhoneCast();return;}
+        if (castPresentation != null) {
+            workoutHomeScreen();
+            return;
+        }
+        inSettingsSub = true;
+        screen("独立投屏");
+        status.setMaxLines(8);
+        castDisplayStatus = status;
+        castAudioStatus = null;
+        refreshCastStatus();
+        Button begin = button("启动独立投屏");
+        Button back = settingBack();
+        begin.setOnClickListener(v -> startIndependentCast());
+        back.setOnClickListener(v -> {
+            if (PhoneModeHomeActivity.CAST.equals(phoneHomeDestination)) preferredHome();
+            else settingsMenu();
+        });
+        root.addView(text(tr(PhoneCastPanel.CAST_HINT),16));
+        root.addView(begin);
+        root.addView(back);
+        focusNextFrame(begin);
+    }
+
+    private void startIndependentCast() {
+        if (castPresentation != null || isFinishing()) return;
+        android.view.Display display = availableCastDisplay();
+        if (display == null) {
+            refreshCastStatus();
+            return;
+        }
+        PadGamePresentation presentation = new PadGamePresentation(this, display);
+        try {
+            presentation.show();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Cannot open independent display", e);
+            if(castDisplayStatus!=null)castDisplayStatus.setText(tr("系统拒绝独立显示，可继续普通模式。"));
+            return;
+        }
+        if(phoneMode() && inGameDialog)closeGameDialog();
+        returnAfterCastCalibration=phoneMode();
+        castPresentation = presentation;
+        phoneHomeDestination = null;
+        castScaledRes = scaledResources(display, true);
+        castMeasuredModeId = display.getMode().getModeId();
+        castRequestedHeight = 0;
+        presentation.setOnDismissListener(dialog -> {
+            if (castPresentation == presentation) stopIndependentCast();
+        });
+        castOutputSignature = "";
+        castMeasurementStatus = "尚未校准";
+        showCastCenter();
+        workoutHomeScreen();
+        refreshCastAudioRoute();
+        if(returnAfterCastCalibration){
+            if(castNeedsCalibration)requestCastCalibration(true);
+            else if(castCalibration==null){returnAfterCastCalibration=false;openPhoneHome(false);}
+        }
+    }
+
+    private void showCastCenter() {
+        if (castPresentation == null) return;
+        castSettingsOpen = false;
+        if(phoneMode()){showPhoneCast();return;}
+        phoneCastPanel=null;
+        buildingCastCenter = true;
+        try {
+            buildCastCenter();
+        } finally {
+            buildingCastCenter = false;
+        }
+    }
+
+    private void buildCastCenter() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setBackgroundColor(theme.cBg);
+        page.setPadding(dp(32), dp(20), dp(32), dp(20));
+        LinearLayout.LayoutParams title = new LinearLayout.LayoutParams(-2, -2);
+        title.bottomMargin = dp(10);
+        page.addView(shadowTitle("投屏控制中心", 26), title);
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout items = new LinearLayout(this);
+        items.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(items);
+        page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
+        castDisplayStatus = text("", 17);
+        castDeviceStatus = text("", 14);
+        castAudioStatus = text("", 15);
+        for (TextView line : new TextView[]{castDisplayStatus, castDeviceStatus, castAudioStatus}) {
+            line.setPadding(0, dp(10), 0, dp(10));
+            items.addView(line);
+        }
+        LinearLayout modes = new LinearLayout(this);
+        castModeButtons = new Button[CAST_OUTPUT_HEIGHTS.length];
+        for (int i = 0; i < CAST_OUTPUT_HEIGHTS.length; i++) {
+            int height = CAST_OUTPUT_HEIGHTS[i];
+            Button choice = button("");
+            styleOption(choice);
+            choice.setOnClickListener(v -> requestCastOutput(height));
+            castModeButtons[i] = choice;
+            LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(0, -2, 1);
+            if (i + 1 < CAST_OUTPUT_HEIGHTS.length) cell.rightMargin = dp(8);
+            modes.addView(choice, cell);
+        }
+        items.addView(modes);
+        castModeStatus = text("", 14);
+        castModeStatus.setPadding(0, dp(8), 0, dp(8));
+        items.addView(castModeStatus);
+        castBoundaryTest = button("显示电视边框测试");
+        castBoundaryTest.setOnClickListener(v -> {
+            if (castPresentation == null) return;
+            castPresentation.setBoundaryTestVisible(!castPresentation.isBoundaryTestVisible());
+            refreshCastStatus();
+        });
+        castCameraToggle = button(localCamera == null ? "开启本机摄像头" : "关闭本机摄像头");
+        castCameraToggle.setOnClickListener(v -> {
+            toggleLocalCamera();
+            refreshCastStatus();
+        });
+        Button motionSettings = button("体感与心率");
+        motionSettings.setOnClickListener(v -> {
+            if (!openCastSettingsPage()) return;
+            motionSettingsFromCast = true;
+            motionSettingsMenu();
+        });
+        Button calibration = button("自动校准音画同步");
+        calibration.setOnClickListener(v -> requestCastCalibration(true));
+        for (Button control : new Button[]{castBoundaryTest, castCameraToggle, motionSettings, calibration}) {
+            styleOption(control);
+            LinearLayout.LayoutParams row = new LinearLayout.LayoutParams(-1, -2);
+            row.bottomMargin = dp(6);
+            items.addView(control, row);
+        }
+        Button back = button("返回");
+        back.setOnClickListener(v -> settingsMenu());
+        styleOption(back);
+        LinearLayout.LayoutParams footer = new LinearLayout.LayoutParams(dp(190), -2);
+        footer.topMargin = dp(10);
+        page.addView(back, footer);
+        super.setContentView(page);
+        ui.removeCallbacks(castCenterTick);
+        ui.post(castCenterTick);
+        refreshCastStatus();
+    }
+
+    private void stopIndependentCast() {
+        PadGamePresentation presentation = castPresentation;
+        if (presentation == null) return;
+        if (castSettingsOpen) closeGameDialog();
+        stopCastCalibration();
+        returnAfterCastCalibration=false;castMicRequested=false;
+        castRound=false;roundVideoLag=-1;castClockStartMs=castHudOffsetMs=castRoundSyncMs=0;castVideoDelayMs=-1;castRoundAudioDelayMs = castAudioDelayMs = 0;
+        castPresentation = null;
+        castScaledRes = null;
+        castNeedsCalibration = false;
+        castSettingsOpen = false;
+        phoneCastPanel=null;
+        castDisplayStatus = castAudioStatus = castDeviceStatus = castModeStatus = null;
+        castModeButtons = null;
+        castBoundaryTest = null;
+        castCameraToggle = null;
+        motionSettingsFromCast = false;
+        castMeasuredModeId = -1;
+        ui.removeCallbacks(castCenterTick);
+        stopPlayback();
+        if (cameraSessionToken != 0) endCameraSession(false);
+        presentation.setOnDismissListener(null);
+        presentation.dismiss();
+        if(phoneHomeOpen){
+            closingPhoneController=true;
+            finishActivity(REQ_PHONE_HOME);
+        }else if (!isFinishing() && !isDestroyed()) preferredHome();
+    }
+
+    private boolean castSettingsAvailable() {
+        return !inScoreScreen && !inPkResultScreen && !active && !songLoading && !inPlaySession && !inSelectScreen && !inPkWait
+                && !roomOnSongs && !roomInSelect && !inRoomGame && !inGameDialog;
+    }
+
+    private String castRouteSignature() {
+        if (castPresentation == null) return "";
+        StringBuilder route = new StringBuilder(castPresentation.getDisplay().getName()).append("|").append(castMeasuredModeId);
+        if (castRouter != null) {
+            android.media.MediaRouter.RouteInfo selected = castRouter.getSelectedRoute(android.media.MediaRouter.ROUTE_TYPE_LIVE_AUDIO);
+            if (selected != null) route.append('|').append(selected.getName());
+        }
+        if (castAudioManager != null) {
+            for (android.media.AudioDeviceInfo output : castAudioManager.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS)) {
+                if (CastAudioCalibration.isExternalSpeaker(output.getType()))
+                    route.append('|').append(output.getType()).append(':').append(output.getAddress());
+            }
+        }
+        return route.append(useExoAudio()?"|exo":"|mp").toString();
+    }
+
+    private void refreshCastAudioRoute() {
+        if (castPresentation == null) return;
+        String output = castRouteSignature();
+        if (output.equals(castOutputSignature)) return;
+        stopCastCalibration();
+        castOutputSignature = output;
+        SharedPreferences saved=getSharedPreferences("pad_cast_av_v2",MODE_PRIVATE);
+        castClockStartMs=saved.getInt("clock:"+output,0);
+        castAudioDelayMs=saved.getInt("a:"+output,0);
+        castVideoDelayMs=saved.getInt("v:"+output,-1);
+        castMeasurementStatus = "音频输出已变化，待校准";
+        castNeedsCalibration=castAudioDelayMs<=0||(castVideoDelayMs<0&&hasCastLens());
+        refreshCastStatus();
+        if(castNeedsCalibration)requestCastCalibration(false);
+    }
+
+    private boolean getLifecycleReadyForCast(){
+        return !isFinishing()&&!isDestroyed()&&(!portraitControls||!phoneHomeOpen);
+    }
+    private void requestCastCalibration(boolean interactive) {
+        if (castPresentation == null || castCalibration != null || !getLifecycleReadyForCast()) return;
+        if(castMicRequested || castSettingsOpen)return;
+        // A settings dialog, the room browser or results are not active playback.
+        if(active || songLoading || inPlaySession || inSelectScreen || inPkWait || inRoomGame){
+            if(interactive)Toast.makeText(this,tr("请结束游玩或摄像头体感后再校准"),Toast.LENGTH_LONG).show();
+            return;
+        }
+        if(cameraSessionToken!=0||localCamera!=null){
+            if(interactive)Toast.makeText(this,tr("请结束游玩或摄像头体感后再校准"),Toast.LENGTH_LONG).show();
+            return;
+        }
+        if(!interactive && !hasWindowFocus())return;
+        boolean camera=hasCastLens();
+        if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED
+                || (camera&&checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED)){
+            if(interactive){
+                castMicRequested=true;
+                requestPermissions(camera?new String[]{Manifest.permission.RECORD_AUDIO,Manifest.permission.CAMERA}
+                        :new String[]{Manifest.permission.RECORD_AUDIO},CAST_MIC_PERMISSION);
+            }
+            return;
+        }
+        stopSongPreview(false);
+        stopBgm();
+        CastAudioCalibration task=new CastAudioCalibration();
+        castCalibration=task;castNeedsCalibration=false;
+        final String route=castOutputSignature;
+        try{
+            castPresentation.setBoundaryTestVisible(false);
+            castSyncPanel=new CastSyncPanel(this,castPresentation.stage(),phoneMode(),this::tr,
+                ()->startCastMeasurement(task,route),()->{
+                    if(castCalibration==task){stopCastCalibration();refreshCastStatus();}
+                },reason->finishCastCalibration(task,route,0,reason));
+            refreshCastStatus();
+        }catch(Exception e){finishCastCalibration(task,route,0,"无法启动校准");}
+    }
+    private void startCastMeasurement(CastAudioCalibration task,String route){
+        if(castCalibration!=task||castPresentation==null||castSyncPanel==null)return;
+        task.onPlay=castSyncPanel::audioStarted;
+        final boolean exoProbe=useExoAudio();
+        android.media.MediaRouter.RouteInfo selectedAudio=castRouter==null?null:
+                castRouter.getSelectedRoute(android.media.MediaRouter.ROUTE_TYPE_LIVE_AUDIO);
+        final boolean castAudioSelected=selectedAudio!=null && selectedAudio.getPresentationDisplay()!=null
+                && selectedAudio.getPresentationDisplay().getDisplayId()==castPresentation.getDisplay().getDisplayId();
+        castMeasurementStatus="正在校准，请保持安静";
+        refreshCastStatus();
+        new Thread(() -> {
+            try {
+                int measured = task.measure(getApplicationContext(),castAudioSelected,file->{
+                    if(exoProbe)return prepareExoAudio(file);
+                    MediaPlayer probe=new MediaPlayer();
+                    try{
+                        probe.setAudioAttributes(new android.media.AudioAttributes.Builder()
+                            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC).build());
+                        probe.setDataSource(file.getAbsolutePath());
+                        probe.prepare();
+                        return new MpAudio(probe);
+                    }catch(Exception ex){probe.release();throw ex;}
+                });
+                ui.post(() -> finishCastCalibration(task, route, measured, null));
+            } catch (Exception failure) {
+                ui.post(() -> finishCastCalibration(task, route, 0, failure.getMessage()));
+            }
+        }, "pad-cast-audio").start();
+    }
+
+    private void finishCastCalibration(CastAudioCalibration task, String route, int measured, String error) {
+        if (castCalibration != task || castPresentation == null) return;
+        task.cancelled=true;
+        boolean visual=castSyncPanel!=null&&castSyncPanel.visual();
+        int video=visual?castSyncPanel.videoDelay():-1;
+        if(!route.equals(castRouteSignature())){refreshCastAudioRoute();return;}
+        if(measured>0&&measured-task.clockStartMs< -80){measured=0;error="声音与播放进度不一致，请重试";}
+        if(measured>0&&visual&&(video<0||Math.abs(video-measured)>1000)){
+            measured=0;error="画面延迟不稳定，请对准外屏重新校准";
+        }
+        if(measured>0){
+            castAudioDelayMs=measured;castVideoDelayMs=video;castClockStartMs=task.clockStartMs;
+            getSharedPreferences("pad_cast_av_v2", MODE_PRIVATE).edit().putInt("a:"+route,measured)
+                .putInt("clock:"+route,castClockStartMs).putInt("v:"+route,video).apply();
+            Log.i(TAG,"CAST AV audio="+measured+" video="+video);
+        }
+        castMeasurementStatus=measured>0?"已校准":(error==null?"校准失败，请重新测试":error);
+        String result=measured>0?"":tr(castMeasurementStatus);
+        final boolean ok=measured>0;
+        Runnable finish=()->{
+            if(castCalibration!=task)return;
+            stopCastCalibration();refreshCastStatus();
+            if(ok&&phoneMode()){
+                returnAfterCastCalibration=false;openPhoneHome(false);
+            }
+        };
+        if(ok){finish.run();return;}
+        if(castSyncPanel!=null){
+            castSyncPanel.result(result,false,finish);
+            if(castSyncPanel.contactMode())return;
+        }else Toast.makeText(this,result,Toast.LENGTH_LONG).show();
+        ui.postDelayed(finish,3000);
+    }
+
+    private void stopCastCalibration() {
+        if (castCalibration == null) return;
+        castCalibration.cancelled = true;
+        castCalibration = null;
+        if(castSyncPanel!=null){castSyncPanel.close();castSyncPanel=null;}
+        ensureBgm();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        if (castPresentation != null) state.putInt("cast_display_id", castPresentation.getDisplay().getDisplayId());
+        state.putBoolean("phone_home_open", phoneHomeOpen);
+        super.onSaveInstanceState(state);
+    }
+
+    @Override public void setContentView(View view) {
+        if (castPresentation != null && !castSettingsOpen) castPresentation.showGame(view);
+        else super.setContentView(view);
+    }
+
+    private FrameLayout playerContentHost() {
+        return castPresentation != null && !castSettingsOpen ? castPresentation.stage()
+                : findViewById(android.R.id.content);
+    }
+
+    private View playerFocus() {
+        return castPresentation != null && !castSettingsOpen ? castPresentation.stage().findFocus() : getCurrentFocus();
+    }
+
+    private boolean openCastSettingsPage() {
+        if (castPresentation != null && !castSettingsOpen) {
+            if (!castSettingsAvailable() || cameraSessionToken != 0) {
+                Toast.makeText(this, tr("请结束游玩或摄像头体感后再进入设置"), Toast.LENGTH_LONG).show();
+                return false;
+            }
+            stopCastCalibration();
+            castSettingsOpen = true;
+        }
+        return true;
+    }
+
     private void settingsMenu() {
+        if(phoneMode()){
+            if(castSettingsOpen&&castPresentation!=null)workoutHomeScreen();
+            openPhoneHome(true);
+            return;
+        }
+        if (!openCastSettingsPage()) return;
+        motionSettingsFromCast = false;
         inEndpointSettings = false;
+        relayFromHome=false;
         stopPlayback();
         atHome = true;
         inSettingsSub = false;
@@ -4385,59 +5874,112 @@ public final class MainActivity extends Activity {
         ImageView ht = shadowTitle("舞动TV · 设置", 27);
         // 右上角同一行：IP 在版本左边
         String localIp = CrashLogServer.localIp(this);
-        TextView ip = text("IP " + (localIp == null ? "未连接" : localIp) + "   ", 14);
-        ip.setTextColor(theme.cMuted);
-        TextView ver = text("版本 " + APP_VERSION + "   发布 " + APP_BUILD_DATE, 14);
-        ver.setTextColor(theme.cMuted);
-        // 标题必须 wrap_content（与其它设置子页的 screen() 标题大小一致）。
-        // 之前用 weight=1 撑满剩余宽度，配合 shadowTitle 的 adjustViewBounds 会把标题位图等比放大，显得特别大。
-        head.addView(ht, new LinearLayout.LayoutParams(-2, -2));
-        View headSpacer = new View(this); // 撑开中间，把 IP/版本推到最右
-        head.addView(headSpacer, new LinearLayout.LayoutParams(0, 1, 1));
-        head.addView(ip);
-        head.addView(ver);
+        String address="IP "+(localIp==null||localIp.isEmpty()?tr("未连接"):localIp);
+        TextView ip=text(address,14);
+        TextView ver=text(tr("版本")+" "+APP_VERSION+"   "+tr("发布")+" "+APP_BUILD_DATE,13);
+        ip.setTextColor(theme.cText);ver.setTextColor(theme.cText);
+        head.addView(ht,new LinearLayout.LayoutParams(-2,-2));
+        LinearLayout details=new LinearLayout(this);details.setOrientation(LinearLayout.VERTICAL);
+        details.setGravity(Gravity.RIGHT|Gravity.CENTER_VERTICAL);details.setPadding(dp(10),0,0,0);
+        for(TextView line:new TextView[]{ip,ver}){
+            line.setGravity(Gravity.RIGHT);line.setSingleLine(true);
+            if(android.os.Build.VERSION.SDK_INT>=26)line.setAutoSizeTextTypeUniformWithConfiguration(9,line==ip?14:13,1,android.util.TypedValue.COMPLEX_UNIT_SP);
+            details.addView(line,new LinearLayout.LayoutParams(-1,dp(20)));
+        }
+        head.addView(details,new LinearLayout.LayoutParams(0,-2,1f));
+        ensureWebRelay();
+        settingsRelayLine=ip;
+        settingsIpText=address;
+        refreshSettingsRelay();
         LinearLayout.LayoutParams headLp = new LinearLayout.LayoutParams(-1, -2);
-        headLp.bottomMargin = dp(16); // 标题与选项列表拉开距离，不贴合
+        headLp.bottomMargin = dp(8); // 标题与选项列表拉开距离，不贴合
         root.addView(head, headLp);
         status = text("", 16); // 不再显示"选择要设置的选项"提示
         status.setVisibility(View.GONE);
         root.addView(status);
         installScreen();
 
-        Button conn = button("文件设置");
-        Button dec = button("解码设置");
-        Button ui = button("界面设置");
+        View conn = settingsRow("文件设置","选择歌曲目录，连接本地存储、共享文件夹或 WebDAV 云盘。");
+        View dec = settingsRow("解码设置","切换视频解码和音频播放方式，解决卡顿、黑屏或没有声音的问题。");
+        View ui = settingsRow("界面设置","更换皮肤，调整动作提示大小、歌词颜色和判定线颜色。");
         // ★PAD版新增：本机蓝牙直连（手柄陀螺仪体感 + BLE 心率设备），不依赖手机桥
-        Button padBt = button("心率体感");
+        View padBt = settingsRow("体感心率","设置摄像头体感、体感手柄和心率广播。");
         // ★用户12-07：人物卡管理对齐体感端，PAD 本机即主库
-        Button cards = button("玩家档案");
+        View cards = settingsRow("玩家档案","管理玩家资料，查看每位玩家的运动记录。");
         // ★用户12-07：演示模式入口已从设置移除，改由搜索页输入密码 demomode 开/关。
-        Button webMotion = button("联机功能");
-        Button log = button("崩溃日志");
-        Button clearBtn = button("清除数据");
+        View webMotion = settingsRow("联机功能","设置联网接口，管理畅快连和网页体感。");
+        View log = settingsRow("崩溃日志","查看程序异常退出时的记录，帮助排查问题。");
+        View clearBtn = settingsRow("清除数据","重置设置或清除本机数据。操作前需要再次确认。");
         // ★12-11：设置主页返回按键，统一命名「返回游戏」（此前叫「返回首页」）
-        Button homeBtn = button("返回游戏");
+        Button homeBtn = settingBack();
+        if (castPresentation != null) homeBtn.setText(tr("退出独立投屏"));
         // ★用户12-07长期规则：设置菜单必须有「退出游戏」按键（彻底退出APP）
-        Button exitBtn = button("退出游戏");
-        root.addView(conn); root.addView(dec); root.addView(ui); root.addView(padBt); root.addView(cards); root.addView(webMotion); root.addView(log); root.addView(clearBtn); root.addView(homeBtn); root.addView(exitBtn);
+        View exitBtn = settingsRow("退出游戏","关闭舞动TV，停止音乐和后台服务。");
+        ScrollView options=new ScrollView(this);
+        options.setFillViewport(true); options.setVerticalScrollBarEnabled(false);
+        LinearLayout rows=new LinearLayout(this);rows.setOrientation(LinearLayout.VERTICAL);
+        options.addView(rows,new ScrollView.LayoutParams(-1,-2));
+        root.addView(options,new LinearLayout.LayoutParams(-1,0,1f));
+        boolean phone = phoneMode();
+        rows.addView(conn);
+        rows.addView(dec);
+        rows.addView(ui);
+        if (phone) {
+            View tablet = settingsRow("切换到平板模式", "在本机屏幕上游玩。");
+            tablet.setOnClickListener(v -> switchDeviceMode(false));
+            rows.addView(tablet);
+        }
+        if (!phone) {
+            rows.addView(padBt);
+            rows.addView(cards);
+        }
+        rows.addView(webMotion);
+        if (!phone || castPresentation != null) {
+            View cast = settingsRow(phone ? "投屏控制中心" : "独立投屏", castPresentation == null
+                    ? "通过系统连接外接屏幕，电视显示游戏，PAD 显示控制中心。" : "");
+            cast.setOnClickListener(v -> castSetupScreen());
+            rows.addView(cast);
+        }
+        rows.addView(log); rows.addView(clearBtn); rows.addView(exitBtn);
+        LinearLayout modeBar = new LinearLayout(this);
+        modeBar.setOrientation(LinearLayout.HORIZONTAL);
+        modeBar.addView(homeBtn);
+        if (!phone) {
+            Button mobile = button("手机模式");
+            mobile.setTag("phoneModeRight");
+            mobile.setOnClickListener(v -> switchDeviceMode(true));
+            modeBar.addView(mobile);
+        }
+        root.addView(modeBar);
         enableScreenScroll(); // ★PAD触屏：设置项超出屏幕时可手指拖动
+        conn.post(()->{if(conn.isAttachedToWindow()&&conn.isInTouchMode())conn.requestFocusFromTouch();});
         focusNextFrame(conn); // 双帧抢焦：手柄/体感进设置页即可操作，无需遥控器先按一次
         conn.setOnClickListener(v -> settings(false));
         dec.setOnClickListener(v -> decoderSettings());
         ui.setOnClickListener(v -> uiSettings());
-        padBt.setOnClickListener(v -> padBluetoothScreen());
+        padBt.setOnClickListener(v -> motionSettingsMenu());
         cards.setOnClickListener(v -> playerCardScreen());
         webMotion.setOnClickListener(v -> onlineMenu());
         log.setOnClickListener(v -> crashLogScreen());
         clearBtn.setOnClickListener(v -> clearDataScreen());
-        homeBtn.setOnClickListener(v -> { homeReturnNavIdx = 6; workoutHomeScreen(); });
+        homeBtn.setOnClickListener(v -> leaveSettingsHome());
         exitBtn.setOnClickListener(v -> exitGame());
     }
 
 
+    private void leaveSettingsHome() {
+        if (castPresentation != null) {
+            gameDialog(tr("退出独立投屏"), tr("退出后，游戏画面将回到 PAD。"), null,
+                    new String[]{tr("确认"), tr("取消")}, new Runnable[]{this::stopIndependentCast, null});
+        } else {
+            homeReturnNavIdx = 6;
+            preferredHome();
+        }
+    }
+
     // ===== ★清除数据（设置页入口）：分两级，均为游戏内自建确认页 =====
     private static final String[] PREF_SETTINGS = {
-            "bgm", "source", "ui_settings", "decode", "audio", "sidecar", "songsort", "favsort"
+            "bgm", "source", "dav_auth", "dav_client", "share", "ui_settings", "decode", "audio", "sidecar", "songsort", "favsort", PREF_DEVICE_LAYOUT
     };
     private static final String[] PREF_USERDATA = {
             "favorites", "favtimes", "songscores", "scoreMeta", "scoreHistory",
@@ -4448,18 +5990,18 @@ public final class MainActivity extends Activity {
     private void clearDataScreen() {
         inSettingsSub = true;
         screen("清除数据");
-        status.setText("重置设置：只清曲库来源、界面、排序、解码/音频等配置，不删玩家档案、成绩、收藏、健身记录。\n"
+        status.setText(tr("重置设置：只清曲库来源、界面、排序、解码/音频等配置，不删玩家档案、成绩、收藏、健身记录。\n")
                 + "清除全部数据：连同玩家档案（含绑定）、成绩、收藏、健身记录、未提交成绩、日志一起清除；曲库里的歌曲文件不会删除。\n"
                 + "两项操作都不可撤销，请谨慎选择。");
         status.setVisibility(View.VISIBLE);
         Button reset = button("重置设置");
         Button all = button("清除全部数据");
-        Button back = button("返回");
+        Button back = settingBack();
         root.addView(reset); root.addView(all); root.addView(back);
-        reset.setOnClickListener(v -> gameConfirm("重置设置",
+        reset.setOnClickListener(v -> gameConfirm(tr("重置设置"),
                 "确定重置所有设置吗？\n玩家档案、成绩、收藏、健身记录都会保留；曲库来源和界面设置会恢复默认。",
                 () -> doClearData(false)));
-        all.setOnClickListener(v -> gameConfirm("清除全部数据",
+        all.setOnClickListener(v -> gameConfirm(tr("清除全部数据"),
                 "确定清除全部数据吗？\n玩家档案（含手柄/手机绑定）、成绩、收藏、健身记录、未提交成绩、崩溃/判定日志都会被删除，不可恢复！\n曲库歌曲文件不会删除。\n如需彻底清除，手机端/其他设备也要各清一次，否则档案会被同步回来。",
                 () -> doClearData(true)));
         back.setOnClickListener(v -> settingsMenu());
@@ -4476,15 +6018,16 @@ public final class MainActivity extends Activity {
                 try { clearAllPrefsFiles(); } catch (Throwable ignored) {}
                 try { CrashReporter.clearLastCrash(this); } catch (Throwable ignored) {}
                 try { for (java.io.File f : CrashReporter.listCrashFiles(this)) f.delete(); } catch (Throwable ignored) {}
+                File judgeFolder=getExternalFilesDir(null); judgeWriter.execute(()->RoundLogs.clear(judgeFolder==null?getFilesDir():judgeFolder));
                 try { new java.io.File("/sdcard/jdtv_judgelog.txt").delete(); } catch (Throwable ignored) {}
             }
             // WebDAV 文本索引缓存（按地址隔离，清设置时一并删）
             try { clearWebDavCache(); } catch (Throwable ignored) {}
         } catch (Throwable e) {
-            Toast.makeText(this, "清除出错：" + e.getMessage(), Toast.LENGTH_LONG).show();
+            Toast.makeText(this, tr("清除出错：") + e.getMessage(), Toast.LENGTH_LONG).show();
             return;
         }
-        Toast.makeText(this, clearAll ? "全部数据已清除，正在重启" : "设置已重置，正在重启", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, clearAll ? tr("全部数据已清除，正在重启") : tr("设置已重置，正在重启"), Toast.LENGTH_SHORT).show();
         ui.postDelayed(() -> {
             finish();
             try { android.os.Process.killProcess(android.os.Process.myPid()); } catch (Throwable ignored) {}
@@ -4509,7 +6052,7 @@ public final class MainActivity extends Activity {
 
     /** ★用户12-07：设置页「退出游戏」——finish 触发 onDestroy 统一清理服务/播放器后退出。 */
     private void exitGame() {
-        Toast.makeText(this, "已退出舞动TV", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, tr("已退出舞动TV"), Toast.LENGTH_SHORT).show();
         finish();
     }
 
@@ -4518,7 +6061,7 @@ public final class MainActivity extends Activity {
         atHome = true;
         inSettingsSub = true;
         screen("舞动TV · 演示模式");
-        status.setText("关：用手机连上后真实体感操作（推荐），首页显示真实运动记录。\n开：模拟手柄自动接入并自动评分；首页统计、最近记录和封面带浮层显示 10 条演示数据，不写入真实历史。\n改完需重新进入歌曲生效。");
+        status.setText(tr("关：用手机连上后真实体感操作（推荐），首页显示真实运动记录。\n开：模拟手柄自动接入并自动评分；首页统计、最近记录和封面带浮层显示 10 条演示数据，不写入真实历史。\n改完需重新进入歌曲生效。"));
         status.setVisibility(View.VISIBLE);
         final String[] names = {"关（手机真实体感）", "开（自动演示）"};
         final Button[] bs = new Button[names.length];
@@ -4533,7 +6076,7 @@ public final class MainActivity extends Activity {
                 demoSettings();
             });
         }
-        Button back = button("返回");
+        Button back = settingBack();
         root.addView(back);
         back.requestFocus();
         back.setOnClickListener(v -> settingsMenu());
@@ -4545,6 +6088,7 @@ public final class MainActivity extends Activity {
         stopPlayback();
         atHome = true;
         screen("玩家档案");
+        root.setTag("playerCardList");
         subtitleText("点头像查看记录、改昵称、运动参数、换色、绑B站、删除");
         status.setVisibility(View.GONE);
 
@@ -4562,14 +6106,11 @@ public final class MainActivity extends Activity {
         }
         root.addView(hsv, new LinearLayout.LayoutParams(-1, -2));
 
-        Button add = button("新增玩家档案");
-        Button back = button("返回");
+        Button add = button("新增玩家档案");add.setTag("footerAction");
+        Button back = settingBack();
         root.addView(add); root.addView(back);
         add.setOnClickListener(v -> showNewCardDialog());
-        back.setOnClickListener(v -> {
-            if (allRefs != null) showSongs(allRefs, "全部歌曲");
-            else settingsMenu();
-        });
+        back.setOnClickListener(v -> settingsMenu());
         focusNextFrame(add);
     }
 
@@ -4636,29 +6177,29 @@ public final class MainActivity extends Activity {
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(16), dp(8), dp(16), dp(8));
         final EditText nameEt = new EditText(this);
-        nameEt.setHint("昵称（如 舞者小明）"); nameEt.setSingleLine(true);
+        nameEt.setHint(tr("昵称（如 舞者小明）")); nameEt.setSingleLine(true);
         form.addView(nameEt);
         final EditText hEt = new EditText(this);
-        hEt.setHint("身高 cm（如 170）"); hEt.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        hEt.setHint(tr("身高 cm（如 170）")); hEt.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
         form.addView(hEt);
         final EditText wEt = new EditText(this);
-        wEt.setHint("体重 kg（如 60）");
+        wEt.setHint(tr("体重 kg（如 60）"));
         wEt.setInputType(android.text.InputType.TYPE_CLASS_NUMBER | android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL);
         form.addView(wEt);
         final EditText aEt = new EditText(this);
-        aEt.setHint("年龄（如 30）"); aEt.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        aEt.setHint(tr("年龄（如 30）")); aEt.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
         form.addView(aEt);
         final int[] gender = {0};
         final Button genderBtn = new Button(this);
-        genderBtn.setText("性别：未设置（点选男/女）");
+        genderBtn.setText(tr("性别：未设置（点选男/女）"));
         genderBtn.setOnClickListener(v -> {
             gender[0] = (gender[0] + 1) % 3;
-            genderBtn.setText("性别：" + (gender[0] == 1 ? "男" : gender[0] == 2 ? "女" : "未设置（点选男/女）"));
+            genderBtn.setText(tr("性别：") + (gender[0] == 1 ? tr("男") : gender[0] == 2 ? tr("女") : tr("未设置（点选男/女）")));
         });
         form.addView(genderBtn);
         formScroll.addView(form, new android.widget.ScrollView.LayoutParams(-1, -2));
         applyTouchFocusTree(formScroll); // touch mode 下五项输入框/按钮全部可聚焦，遥控器方向键可逐项下行
-        gameDialog("新增玩家档案", "填写昵称/身高/体重/年龄，点「性别」切换男/女，再按「创建」。", formScroll,
+        gameDialog(tr("新增玩家档案"), tr("填写昵称/身高/体重/年龄，点「性别」切换男/女，再按「创建」。"), formScroll,
                 new String[]{"创建", "取消"},
                 new Runnable[]{
                         () -> {
@@ -4666,12 +6207,12 @@ public final class MainActivity extends Activity {
                             String hs = hEt.getText().toString().trim(), ws = wEt.getText().toString().trim();
                             String as = aEt.getText().toString().trim();
                             if (name.isEmpty() || hs.isEmpty() || ws.isEmpty() || as.isEmpty() || gender[0] == 0) {
-                                Toast.makeText(this, "请把昵称/身高/体重/年龄/性别填全", Toast.LENGTH_LONG).show(); return;
+                                Toast.makeText(this, tr("请把昵称/身高/体重/年龄/性别填全"), Toast.LENGTH_LONG).show(); return;
                             }
                             try {
                                 int hgt = Integer.parseInt(hs), wt = Math.round(Float.parseFloat(ws)), age = Integer.parseInt(as);
                                 if (hgt < 80 || hgt > 230 || wt < 20 || wt > 200 || age < 3 || age > 120) {
-                                    Toast.makeText(this, "数值超出范围（身高80~230 体重20~200 年龄3~120）", Toast.LENGTH_LONG).show(); return;
+                                    Toast.makeText(this, tr("数值超出范围（身高80~230 体重20~200 年龄3~120）"), Toast.LENGTH_LONG).show(); return;
                                 }
                                 PlayerCard c = newPlayerCard(name, CARD_PALETTE[playerCards.size() % CARD_PALETTE.length]);
                                 c.heightCm = hgt; c.weightKg = wt; c.age = age; c.gender = gender[0];
@@ -4679,7 +6220,7 @@ public final class MainActivity extends Activity {
                                 savePlayerCards();
                                 playerCardScreen();
                             } catch (NumberFormatException e) {
-                                Toast.makeText(this, "身高/体重/年龄请填数字", Toast.LENGTH_LONG).show();
+                                Toast.makeText(this, tr("身高/体重/年龄请填数字"), Toast.LENGTH_LONG).show();
                             }
                         },
                         null
@@ -4692,6 +6233,7 @@ public final class MainActivity extends Activity {
         PlayerCard card = findCard(cardId);
         if (card == null) { playerCardScreen(); return; }
         screen("玩家档案 · " + card.name);
+        root.setTag("playerCardDetail");
         subtitleText(card.biliUid != null && card.biliUid.matches("\\d+")
                 ? "B站UID " + card.biliUid : "未绑定B站");
 
@@ -4711,11 +6253,6 @@ public final class MainActivity extends Activity {
         root.addView(nameEt);
         Button saveName = button(biliBound ? "昵称来自B站（不可修改）" : "保存昵称");
         saveName.setEnabled(!biliBound);
-        saveName.setOnClickListener(v -> {
-            String n = nameEt.getText().toString().trim();
-            if (n.isEmpty()) { Toast.makeText(this, "昵称不能为空", Toast.LENGTH_SHORT).show(); return; }
-            card.name = n; savePlayerCards(); cardDetail(cardId);
-        });
         root.addView(saveName);
 
         section("运动参数（用于卡路里测算，PAD 本机可编辑）");
@@ -4723,51 +6260,53 @@ public final class MainActivity extends Activity {
         final EditText wEt = sportField(sportBox, "体重 kg（如 60）", card.weightKg);
         final EditText hEt = sportField(sportBox, "身高 cm（如 170）", card.heightCm);
         final EditText aEt = sportField(sportBox, "年龄（如 30）", card.age);
-        final int[] genderPick = {card.gender};
-        final Button[] genderBtn = new Button[1];
-        genderBtn[0] = button("性别：" + (genderPick[0] == 1 ? "男" : genderPick[0] == 2 ? "女" : "未设置"));
-        genderBtn[0].setOnClickListener(v -> {
-            genderPick[0] = (genderPick[0] + 1) % 3;
-            genderBtn[0].setText("性别：" + (genderPick[0] == 1 ? "男" : genderPick[0] == 2 ? "女" : "未设置"));
-        });
-        sportBox.addView(genderBtn[0]);
+        final int[] genderPick={card.gender};
+        LinearLayout genderRow=new LinearLayout(this);
+        Button[] genders={button("未设置"),button("男"),button("女")};
+        Runnable markGender=()->{
+            String[] labels={"未设置","男","女"};
+            for(int idx=0;idx<genders.length;idx++)
+                genders[idx].setText((genderPick[0]==idx?"● ":"○ ")+tr(labels[idx]));
+        };
+        for(int idx=0;idx<genders.length;idx++){
+            final int choice=idx;
+            genders[idx].setOnClickListener(v->{genderPick[0]=choice;markGender.run();});
+            genderRow.addView(genders[idx],new LinearLayout.LayoutParams(0,-2,1));
+        }
+        sportBox.addView(text(tr("性别"),13));
+        sportBox.addView(genderRow);
+        markGender.run();
         Button saveSport = button("保存运动参数");
         saveSport.setOnClickListener(v -> {
             try {
-                String ws = wEt.getText().toString().trim(), hs = hEt.getText().toString().trim(), as = aEt.getText().toString().trim();
-                card.weightKg = ws.isEmpty() ? 0 : Math.max(20, Math.min(200, Integer.parseInt(ws)));
-                card.heightCm = hs.isEmpty() ? 0 : Math.max(80, Math.min(230, Integer.parseInt(hs)));
-                card.age = as.isEmpty() ? 0 : Math.max(3, Math.min(120, Integer.parseInt(as)));
-                card.gender = genderPick[0];
-                savePlayerCards(); cardDetail(cardId);
-                Toast.makeText(this, "运动参数已保存", Toast.LENGTH_SHORT).show();
-            } catch (Exception e) { Toast.makeText(this, "请输入数字", Toast.LENGTH_SHORT).show(); }
+                int weight=cardNumber(wEt,20,200);
+                int height=cardNumber(hEt,80,230);
+                int age=cardNumber(aEt,3,120);
+                card.weightKg=weight;
+                card.heightCm=height;
+                card.age=age;
+                card.gender=genderPick[0];
+                savePlayerCards();
+                Toast.makeText(this,tr("运动参数已保存"),Toast.LENGTH_SHORT).show();
+            } catch (IllegalArgumentException problem) {
+                Toast.makeText(this,tr("请检查身高、体重和年龄的数字范围"),Toast.LENGTH_SHORT).show();
+            }
         });
         sportBox.addView(saveSport);
-
-        section("颜色");
-        Button recolor = button("更换颜色");
-        recolor.setTextColor(card.color != 0 ? card.color : theme.cText);
-        recolor.setOnClickListener(v -> {
-            int cur = card.color, next = CARD_PALETTE[0];
-            for (int i = 0; i < CARD_PALETTE.length; i++) if (CARD_PALETTE[i] == cur) { next = CARD_PALETTE[(i + 1) % CARD_PALETTE.length]; break; }
-            card.color = next; savePlayerCards(); cardDetail(cardId);
-        });
-        root.addView(recolor);
 
         section("B站绑定（同步昵称+头像）");
         LinearLayout biliBox = card();
         final EditText uidEt = new EditText(this);
         uidEt.setTextColor(theme.cText); uidEt.setHintTextColor(theme.cMuted); // ★同上：深色底显式跟随App主题色
         uidEt.setText(card.biliUid == null ? "" : card.biliUid);
-        uidEt.setHint("输入B站数字UID");
+        uidEt.setHint(tr("输入B站数字UID"));
         uidEt.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
         biliBox.addView(uidEt);
         Button biliSync = button("从B站同步昵称和头像");
         biliSync.setOnClickListener(v -> {
             final String input = uidEt.getText().toString().trim();
-            if (!input.matches("\\d+")) { Toast.makeText(this, "请输入数字UID", Toast.LENGTH_SHORT).show(); return; }
-            Toast.makeText(this, "正在同步B站信息…", Toast.LENGTH_SHORT).show();
+            if (!input.matches("\\d+")) { Toast.makeText(this, tr("请输入数字UID"), Toast.LENGTH_SHORT).show(); return; }
+            Toast.makeText(this, tr("正在同步B站信息…"), Toast.LENGTH_SHORT).show();
             new Thread(() -> {
                 try {
                     BiliSync.Card bc = BiliSync.fetch(input);
@@ -4780,10 +6319,10 @@ public final class MainActivity extends Activity {
                             c.name = nm; c.biliUid = uid;
                             if (avatar != null) c.avatar = avatar;
                             savePlayerCards(); cardDetail(cardId);
-                            Toast.makeText(this, "B站信息已同步" + (avatar == null ? "（头像下载失败）" : ""), Toast.LENGTH_SHORT).show();
+                            Toast.makeText(this, tr("B站信息已同步") + (avatar == null ? tr("（头像下载失败）") : ""), Toast.LENGTH_SHORT).show();
                         }
                     });
-                } catch (Exception e) { ui.post(() -> Toast.makeText(this, "同步失败：" + e.getMessage(), Toast.LENGTH_LONG).show()); }
+                } catch (Exception e) { ui.post(() -> Toast.makeText(this, tr("同步失败：") + e.getMessage(), Toast.LENGTH_LONG).show()); }
             }, "pad-bili-sync").start();
         });
         biliBox.addView(biliSync);
@@ -4792,6 +6331,23 @@ public final class MainActivity extends Activity {
             unbind.setOnClickListener(v -> { card.biliUid = ""; savePlayerCards(); cardDetail(cardId); });
             biliBox.addView(unbind);
         }
+
+        section("卡片颜色");
+        LinearLayout colorBox=card();
+        TextView colorPreview=profileColorPreview();
+        colorBox.addView(colorPreview,new LinearLayout.LayoutParams(-1,dp(52)));
+        paintProfileColor(colorPreview,card.name,card.color);
+        Button recolor=button("打开调色盘选色");
+        recolor.setOnClickListener(v->openProfileColorPicker(card,colorPreview));
+        colorBox.addView(recolor);
+        saveName.setOnClickListener(v->{
+            String name=nameEt.getText().toString().trim();
+            if(name.isEmpty()){nameEt.setError(tr("昵称不能为空"));return;}
+            card.name=name;
+            savePlayerCards();
+            paintProfileColor(colorPreview,card.name,card.color);
+            Toast.makeText(this,tr("昵称已保存"),Toast.LENGTH_SHORT).show();
+        });
 
         section("运动记录（最近 " + (card.history != null ? Math.min(card.history.length(), 10) : 0) + " 条）");
         if (card.history != null && card.history.length() > 0) {
@@ -4805,20 +6361,20 @@ public final class MainActivity extends Activity {
             }
         } else {
             TextView empty = text("暂无运动记录", 14);
-            empty.setTextColor(theme.cMuted); root.addView(empty);
+            empty.setTextColor(theme.cText); root.addView(empty);
         }
 
         if (playerCards.size() > 1) {
-            Button del = button("删除此卡（含运动记录）");
+            Button del = button("删除此卡（含运动记录）");del.setTag("footerAction");
             del.setOnClickListener(v -> {
                 final String delName = card.name;
-                gameConfirm("删除玩家档案",
+                gameConfirm(tr("删除玩家档案"),
                         "确定删除「" + delName + "」吗？该角色的全部运动记录会一并删除，不可恢复。",
                         () -> { playerCards.remove(card); savePlayerCards(); playerCardScreen(); });
             });
             root.addView(del);
         }
-        Button back = button("返回");
+        Button back = settingBack();
         back.setOnClickListener(v -> playerCardScreen());
         root.addView(back);
         // ★PAD触屏+遥控器：玩家档案详情内容多（昵称/运动参数/颜色/B站/记录/删除），
@@ -4827,12 +6383,114 @@ public final class MainActivity extends Activity {
         focusNextFrame(biliBound ? wEt : nameEt); // 焦点落在顶部输入框：遥控器方向键可从上往下遍历整页
     }
 
+    private int cardNumber(EditText field,int min,int max){
+        String text=field.getText().toString().trim();
+        if(text.isEmpty())return 0;
+        try{
+            int value=Integer.parseInt(text);
+            if(value>=min&&value<=max){field.setError(null);return value;}
+        }catch(NumberFormatException ignored){}
+        field.setError(min+"–"+max);
+        throw new IllegalArgumentException();
+    }
+
+    private TextView profileColorPreview(){
+        TextView preview=text("",18);
+        preview.setGravity(Gravity.CENTER);
+        preview.setTextColor(Color.WHITE);
+        preview.setShadowLayer(dp(2),0,0,0xcc000000);
+        return preview;
+    }
+
+    private void paintProfileColor(TextView preview,String name,int color){
+        GradientDrawable capsule=new GradientDrawable();
+        capsule.setColor(color);
+        capsule.setCornerRadius(dp(32));
+        capsule.setStroke(dp(2),Color.WHITE);
+        preview.setBackground(capsule);
+        preview.setText(name);
+    }
+
+    private void openProfileColorPicker(PlayerCard player,TextView savedPreview){
+        ScrollView scroll=new ScrollView(this);
+        scroll.setLayoutParams(new LinearLayout.LayoutParams(-1,Math.max(dp(120),Math.min(dp(330),root.getHeight()*3/5))));
+        LinearLayout form=new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(6),dp(6),dp(6),dp(6));
+        scroll.addView(form,new ScrollView.LayoutParams(-1,-2));
+        TextView livePreview=profileColorPreview();
+        form.addView(livePreview,new LinearLayout.LayoutParams(-1,dp(52)));
+        float[] hsv=new float[3];
+        Color.colorToHSV(player.color,hsv);
+        int[] pending={player.color};
+        android.widget.SeekBar[] bars=new android.widget.SeekBar[3];
+        String[] labels={"色相","饱和度","亮度"};
+        LinearLayout palette=new LinearLayout(this);
+        palette.setOrientation(LinearLayout.VERTICAL);
+        form.addView(palette);
+        Runnable preview=()->{
+            pending[0]=Color.HSVToColor(new float[]{bars[0].getProgress(),bars[1].getProgress()/100f,bars[2].getProgress()/100f});
+            paintProfileColor(livePreview,player.name,pending[0]);
+        };
+        for(int i=0;i<bars.length;i++){
+            android.widget.SeekBar bar=new android.widget.SeekBar(this);
+            bars[i]=bar;
+            int max=i==0?360:100;
+            bar.setMax(max);
+            bar.setProgress(Math.round(hsv[i]*(i==0?1:100)));
+            bar.setContentDescription(tr(labels[i]));
+            form.addView(text(tr(labels[i]),13));
+            form.addView(bar,new LinearLayout.LayoutParams(-1,dp(38)));
+        }
+        for(android.widget.SeekBar bar:bars)bar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener(){
+            public void onStartTrackingTouch(android.widget.SeekBar v){}
+            public void onStopTrackingTouch(android.widget.SeekBar v){}
+            public void onProgressChanged(android.widget.SeekBar v,int value,boolean user){if(user)preview.run();}
+        });
+        int[] colors={0xFFF44336, 0xFFE91E63, 0xFF9C27B0, 0xFF673AB7, 0xFF3F51B5, 0xFF2196F3,
+                0xFF03A9F4, 0xFF00BCD4, 0xFF009688, 0xFF4CAF50, 0xFF8BC34A, 0xFFCDDC39,
+                0xFFFFEB3B, 0xFFFFC107, 0xFFFF9800, 0xFFFF5722, 0xFF795548, 0xFF607D8B,
+                0xFFFFFFFF, 0xFFBDBDBD, 0xFF757575, 0xFF212121,
+                0xFF4FC3F7, 0xFFFF6FB5, 0xFFFFA726, 0xFF38E07B, 0xFFB388FF, 0xFFFF8A65};
+        LinearLayout row=null;
+        for(int i=0;i<colors.length;i++){
+            if(i%7==0){row=new LinearLayout(this);palette.addView(row);}
+            final int color=colors[i];
+            Button swatch=button("");
+            GradientDrawable circle=new GradientDrawable();
+            circle.setShape(GradientDrawable.OVAL);
+            circle.setColor(color);
+            circle.setStroke(dp(1),Color.WHITE);
+            swatch.setBackground(circle);
+            swatch.setContentDescription(String.format(Locale.ROOT,"#%06X",color&0xffffff));
+            swatch.setOnClickListener(v->{
+                Color.colorToHSV(color,hsv);
+                bars[0].setProgress(Math.round(hsv[0]));
+                bars[1].setProgress(Math.round(hsv[1]*100));
+                bars[2].setProgress(Math.round(hsv[2]*100));
+                pending[0]=color;
+                paintProfileColor(livePreview,player.name,color);
+            });
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(dp(37),dp(37));
+            lp.setMargins(dp(4),dp(4),dp(4),dp(4));
+            row.addView(swatch,lp);
+        }
+        paintProfileColor(livePreview,player.name,player.color);
+        gameDialog(tr("调色盘"),null,scroll,new String[]{"保存","取消"},new Runnable[]{()->{
+            PlayerCard current=findCard(player.id);
+            if(current==null)return;
+            current.color=pending[0];
+            savePlayerCards();
+            paintProfileColor(savedPreview,current.name,current.color);
+        },null});
+    }
+
     /** 详情内运动参数输入框。 */
     private EditText sportField(LinearLayout box, String hint, int value) {
         EditText e = new EditText(this);
         // ★PAD浅色Manifest主题下 new EditText 默认黑字，压在深色卡片上根本看不清；显式跟随App主题色
         e.setTextColor(theme.cText); e.setHintTextColor(theme.cMuted);
-        e.setHint(hint); e.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        e.setHint(tr(hint)); e.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
         if (value > 0) e.setText(String.valueOf(value));
         box.addView(e);
         return e;
@@ -4852,39 +6510,34 @@ public final class MainActivity extends Activity {
         screen("舞动TV · 扫码连接手环");
         status.setVisibility(View.VISIBLE);
         String ip = CrashLogServer.localIp(this);
+        Bitmap qrImage=null;
         if (ip == null) {
-            status.setText("未取到局域网 IP，请确认已连接 Wi-Fi/网线");
+            status.setText(tr("未取到局域网 IP，请确认已连接 Wi-Fi/网线"));
         } else {
             // 与小米 App 内 PairingUrl.parse 完全一致的格式：host=ip，port=8080（默认即 8080）
             String url = "https://jd.ubicdn.com/mp?ip=" + ip + "&port=" + JdBandServer.PORT;
-            status.setText("用小米运动健康 / 舞力全开控制器 App 扫码，\n"
+            status.setText(tr("用小米运动健康 / 舞力全开控制器 App 扫码，\n")
                     + "手环戴右手腕，进歌曲后按手环确认键认领人物。\n" + url);
             try {
-                Bitmap qr = qrBitmap(QrEncoder.encode(url), 4); // ★用户0.1007：白边收窄到标准4模块(原dp(8)过宽)
-                ImageView iv = new ImageView(this);
-                iv.setImageBitmap(qr);
-                iv.setAdjustViewBounds(true);
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(280), dp(280));
-                lp.gravity = Gravity.CENTER_HORIZONTAL;
-                root.addView(iv, lp);
+                qrImage=qrBitmap(QrEncoder.encode(url),4);
             } catch (Exception e) {
-                status.setText("二维码生成失败：" + e);
+                status.setText(tr("二维码生成失败：") + e);
             }
         }
         bandStatusView = text("正在启动服务…", 15);
-        root.addView(bandStatusView);
+        qrColumns(qrImage).addView(bandStatusView);
         // 服务在进页时启动（按需，不常驻）
         ensureBandServer();
         refreshBandStatus();
 
-        Button stopScan = button("关闭服务");
-        root.addView(stopScan);
+        Button stopScan = button("关闭服务");stopScan.setTag("footerAction");
+        stopScan.setTag("footerAction");root.addView(stopScan);
         stopScan.setOnClickListener(v -> {
             if (bandServer != null) { bandServer.stop(); bandServer = null; }
             connectedBands.clear();
             refreshBandStatus();
         });
-        Button back = button("返回");
+        Button back = settingBack();
         root.addView(back);
         focusNextFrame(back);
         back.setOnClickListener(v -> {
@@ -4906,20 +6559,20 @@ public final class MainActivity extends Activity {
         inWebMotionScan = true;
         screen("网页体感 · 输入编号连接");
         status.setVisibility(View.VISIBLE);
-        status.setText("手机浏览器打开：" + Online.page + "\n"
+        status.setText(tr("手机浏览器打开：") + Online.page + "\n"
                 + "输入下方 6 位配对编号即可连接（无需与电视同一 Wi-Fi）。\n"
                 + "连上后开启体感，挥动手持设备即可评分。");
         ensureWebRelay();
         webMotionStatusView = text("正在连接中继…", 15);
         root.addView(webMotionStatusView);
         refreshWebMotionStatus();
-        Button reCode = button("换一个编号");
+        Button reCode = button("换一个编号");reCode.setTag("footerAction");
         root.addView(reCode);
         reCode.setOnClickListener(v -> {
             if (webRelayClient != null) webRelayClient.regenerateCode();
             refreshWebMotionStatus();
         });
-        Button back = button("返回");
+        Button back = settingBack();
         root.addView(back);
         focusNextFrame(back);
         back.setOnClickListener(v -> {
@@ -4932,23 +6585,32 @@ public final class MainActivity extends Activity {
     private void refreshWebMotionStatus() {
         if (!inWebMotionScan || webMotionStatusView == null) return;
         if (webRelayClient == null) {
-            webMotionStatusView.setText("网页体感服务已关闭");
+            webMotionStatusView.setText(tr("网页体感服务已关闭"));
             return;
         }
         String code = webRelayClient.getCode();
-        if (!webRelayClient.isConnected()) { webMotionStatusView.setText("正在连接畅快连…"); return; }
+        if (!webRelayClient.isConnected()) { webMotionStatusView.setText(tr("正在连接畅快连…")); return; }
         String conn = "已连接";
         String phone = webRelayClient.isPhoneOnline() ? " · 手机已接入" : " · 等待手机输入编号";
-        webMotionStatusView.setText("配对编号：" + code + "\n" + conn + phone);
+        webMotionStatusView.setText(tr("配对编号：") + code + "\n" + conn + phone);
     }
 
     /** 首页与连接页共用：刷新「畅快连：配对码」显示。 */
+    private TextView settingsRelayLine;
+    private String settingsIpText="";
+    private void refreshSettingsRelay(){
+        if(settingsRelayLine==null||root==null||!"settingsHome".equals(root.getTag()))return;
+        String code=webRelayClient!=null&&webRelayClient.isConnected()?webRelayClient.getCode():null;
+        String prefix=Online.ready()?tr("畅快连")+"  "+(code==null||code.isEmpty()?tr("连接中…"):code)+"     ":"";
+        settingsRelayLine.setText(prefix+settingsIpText);
+    }
     private void updateRelayCodeViews() {
-        // 无网络/中继未连上时不显示畅快连（配对码无效，显示反而误导）；连上自动出现，断开自动隐藏。
+        refreshSettingsRelay();
+        refreshRelayMenu();
+        // 连接期间显示状态，注册成功后才显示号码。
         boolean relayUp = webRelayClient != null && webRelayClient.isConnected();
-        if (homeRelayCodeView != null) {
-            homeRelayCodeView.setVisibility(relayUp ? View.VISIBLE : View.GONE);
-            if (relayUp) homeRelayCodeView.setText("畅快连：" + webRelayClient.getCode());
+        if (homeRelayCodeView != null && homeRelayCodeView.isAttachedToWindow()) {
+            homeRelayCodeView.invalidate();
         }
         if (inWebMotionScan) refreshWebMotionStatus();
     }
@@ -5153,7 +6815,7 @@ public final class MainActivity extends Activity {
         finally { if (ipk != null) try { ipk.close(); } catch (Exception ignored) {} }
     }
 
-    /** 版本logo字节：选定版本用其缓存图（verLogoRel key，含网络图），未选/找不到用默认 jd.png。返回 PNG。 */
+    /** 版本logo字节：选定版本用其缓存图（verLogoRel key，含网络图），未选/找不到用默认 dtv.png。返回 PNG。 */
     private byte[] adminVerLogo(String id) {
         Bitmap bm = null;
         try {
@@ -5165,8 +6827,8 @@ public final class MainActivity extends Activity {
                 }
             }
             if (bm == null) bm = unknownVersionLogo;
-            if (bm == null) bm = iconCache.get("list/verlogo/jd.png");
-            if (bm == null) bm = readIcon("list/verlogo/jd.png");
+            if (bm == null) bm = iconCache.get("list/verlogo/dtv.png");
+            if (bm == null) bm = readIcon("list/verlogo/dtv.png");
             if (bm == null) return null;
             java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
             bm.compress(Bitmap.CompressFormat.PNG, 100, bo);
@@ -5230,8 +6892,7 @@ public final class MainActivity extends Activity {
     /** 上传单曲：写文件到 songs/ → 读元数据+存同名封面 → 追加附加索引 → 加入内存列表。 */
     private boolean adminUpload(final String fileName, final byte[] data) {
         if (fileName == null || data == null || data.length == 0) return false;
-        String lower = fileName.toLowerCase(java.util.Locale.ROOT);
-        if (!lower.endsWith(".ipk") && !lower.endsWith(".jdtv")) return false;
+        if (!isPackage(fileName)) return false;
         // 本地 File 源
         if (localRoot != null) {
             try {
@@ -5305,7 +6966,8 @@ public final class MainActivity extends Activity {
                     : refsFromIndex(tmp, rootSmb, null, ctx, null);
             ui.post(() -> {
                 if (allRefs != null) allRefs.addAll(added);
-                if (currentRefs != null && allRefs != null) {
+                if (atHome && homeHeroCard != null && homeHeroCard.isAttachedToWindow()) loadHeroArt(0);
+                if (currentRefs != null && allRefs != null && currentRefs != allRefs) {
                     currentRefs.clear(); currentRefs.addAll(allRefs);
                 }
                 refreshCurrentSongList();
@@ -5314,105 +6976,129 @@ public final class MainActivity extends Activity {
     }
 
     /** 管理后台入口页：显示访问地址 + 二维码 + 启动说明。 */
+    private LinearLayout qrColumns(Bitmap image){
+        LinearLayout panels=new LinearLayout(this);panels.setBaselineAligned(false);
+        root.removeView(status);
+        root.addView(panels,new LinearLayout.LayoutParams(-1,0,1f));
+        if(image!=null){
+            ImageView qr=new ImageView(this);qr.setImageBitmap(image);
+            qr.setScaleType(ImageView.ScaleType.FIT_START);
+            qr.setBackground(null);
+            qr.setPadding(0,0,0,0);
+            panels.addView(qr,new LinearLayout.LayoutParams(0,-1,.33f){{rightMargin=dp(16);}});
+        }
+        ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);
+        panels.addView(scroll,new LinearLayout.LayoutParams(0,-1,.67f));
+        LinearLayout info=new LinearLayout(this);info.setOrientation(LinearLayout.VERTICAL);
+        info.setGravity(Gravity.TOP|Gravity.LEFT);scroll.addView(info);
+        info.addView(status,new LinearLayout.LayoutParams(-1,-2));
+        return info;
+    }
     private void songAdminScreen() {
         stopPlayback();
         atHome = true;
         inSettingsSub = true;
         screen("舞动TV · 歌曲管理后台");
-        status.setText("正在启动服务...");
+        status.setText(tr("正在启动服务..."));
         SongAdminServer sv = songAdminApi();
         sv.start();
         String ip = CrashLogServer.localIp(this);
+        Bitmap qrImage=null;
         if (ip == null) {
-            status.setText("未取到局域网 IP，请确认已连接 Wi-Fi/网线");
+            status.setText(tr("未取到局域网 IP，请确认已连接 Wi-Fi/网线"));
         } else {
             final String url = "http://" + ip + ":" + SongAdminServer.PORT + "/";
-            status.setText("同一局域网内，用手机/电脑浏览器打开：\n" + url
-                    + "\n\n可查看全部歌曲/封面/信息、按版本难度筛选、\n多选批量上传 ipk、永久删除歌曲。");
+            status.setText(tr("同一局域网内，用手机/电脑浏览器打开：\n") + url
+                    + "\n\n可查看全部歌曲/封面/信息、按版本难度筛选、\n多选批量上传 IPK、DTV、JDTV，或永久删除歌曲。");
             try {
-                Bitmap qr = qrBitmap(QrEncoder.encode(url), 4); // ★用户0.1007：白边收窄到标准4模块(原dp(8)过宽)
-                ImageView iv = new ImageView(this);
-                iv.setImageBitmap(qr);
-                iv.setAdjustViewBounds(true);
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(280), dp(280));
-                lp.gravity = Gravity.CENTER_HORIZONTAL;
-                root.addView(iv, lp);
+                qrImage=qrBitmap(QrEncoder.encode(url),4);
             } catch (Exception ignored) {}
         }
         // ★12-12 20:40 定稿：设置子页都要有可见「返回设置」按钮（定稿：各页底部返回设置）
-        Button adminBack = button("返回设置");
+        qrColumns(qrImage);
+        Button adminBack = settingBack();
         root.addView(adminBack);
-        adminBack.setOnClickListener(v -> settingsMenu());
+        adminBack.setOnClickListener(v -> settings(false));
         focusNextFrame(adminBack);
     }
 
     /** 崩溃日志页：显示扫码地址+二维码，列出日志文件，手机扫码可查看并复制文本。 */
-    private void crashLogScreen() {
-        stopPlayback();
-        atHome = true;
-        inSettingsSub = true;
-        inCrashLog = true;
-        crashButtons.clear(); // ★重建页面：清空上一页的按钮引用，避免累积
+    private void crashLogScreen(){
+        stopPlayback();atHome=true;inSettingsSub=true;inCrashLog=true;
+        crashButtons.clear();
         screen("舞动TV · 崩溃日志");
-        status.setText("正在读取日志...");
-        if (crashServer == null) crashServer = new CrashLogServer(this);
+        status.setVisibility(View.GONE);
+        if(crashServer==null)crashServer=new CrashLogServer(this);
         crashServer.start();
-        String ip = CrashLogServer.localIp(this);
-        if (ip == null) {
-            status.setText("未取到局域网 IP，请确认已连接 Wi-Fi/网线");
-        } else {
-            String url = "http://" + ip + ":" + 8899 + "/";
-            status.setText("手机扫码查看并复制日志：\n" + url);
-            try {
-                Bitmap qr = qrBitmap(QrEncoder.encode(url), 4); // ★用户0.1007：白边收窄到标准4模块(原dp(8)过宽)
-                ImageView iv = new ImageView(this);
-                iv.setImageBitmap(qr);
-                iv.setAdjustViewBounds(true);
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(280), dp(280));
-                lp.gravity = Gravity.CENTER_HORIZONTAL;
-                root.addView(iv, lp);
-            } catch (Exception e) {
-                status.setText("二维码生成失败：" + e);
-            }
+        File[] logs=CrashReporter.listCrashFiles(this);
+        LinearLayout panels=new LinearLayout(this);
+        panels.setBaselineAligned(false);
+        root.addView(panels,new LinearLayout.LayoutParams(-1,0,1f));
+        LinearLayout left=new LinearLayout(this);left.setOrientation(LinearLayout.VERTICAL);
+        left.setGravity(Gravity.CENTER);left.setPadding(dp(14),dp(12),dp(14),dp(12));
+        left.setBackground(null);
+        panels.addView(left,new LinearLayout.LayoutParams(0,-1,.33f){{rightMargin=dp(16);}});
+        TextView caption=text(tr("手机扫码查看"),18);caption.setTypeface(null,android.graphics.Typeface.BOLD);
+        left.addView(caption);
+        String ip=CrashLogServer.localIp(this);
+        if(ip!=null&&!ip.isEmpty()){
+            String url="http://"+ip+":8899/";
+            try{
+                ImageView qr=new ImageView(this);
+                qr.setImageBitmap(qrBitmap(QrEncoder.encode(url),6));qr.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                qr.setBackground(null);qr.setPadding(0,0,0,0);
+                left.addView(qr,new LinearLayout.LayoutParams(-1,0,1f){{topMargin=dp(14);bottomMargin=dp(12);}});
+            }catch(Exception ignored){}
+            TextView address=text(url,14);address.setGravity(Gravity.CENTER);left.addView(address);
         }
-        File[] logs = CrashReporter.listCrashFiles(this);
-        if (logs.length == 0) {
-            TextView none = text("暂无崩溃日志", 16);
-            none.setTextColor(theme.cMuted);
-            root.addView(none);
-        } else {
-            for (File f : logs) {
-                Button fb = button("查看 " + f.getName());
-                root.addView(fb);
-                crashButtons.add(fb);
-                fb.setOnClickListener(v -> crashDetailScreen(f));
-            }
+        TextView tip=text(ip==null||ip.isEmpty()?tr("请连接局域网"):tr("手机需连接同一局域网"),13);
+        tip.setGravity(Gravity.CENTER);tip.setTextColor(theme.cText);left.addView(tip,new LinearLayout.LayoutParams(-1,-2){{topMargin=dp(6);}});
+        LinearLayout right=new LinearLayout(this);right.setOrientation(LinearLayout.VERTICAL);
+        right.setPadding(dp(16),dp(14),dp(16),dp(10));
+        right.setBackground(menuSurface(withAlpha(theme.cPanel,200),withAlpha(theme.cText,38)));
+        panels.addView(right,new LinearLayout.LayoutParams(0,-1,.67f));
+        TextView header=text(tr("日志记录")+"  ·  "+logs.length,18);
+        header.setTypeface(null,android.graphics.Typeface.BOLD);right.addView(header);
+        ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);
+        LinearLayout list=new LinearLayout(this);list.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(list);right.addView(scroll,new LinearLayout.LayoutParams(-1,0,1f){{topMargin=dp(12);}});
+        if(logs.length==0){
+            TextView empty=text(tr("暂无崩溃日志"),17);empty.setGravity(Gravity.CENTER);empty.setTextColor(theme.cText);
+            list.addView(empty,new LinearLayout.LayoutParams(-1,-1));
         }
-        Button clear = button("清除全部日志");
-        root.addView(clear);
-        crashButtons.add(clear);
-        clear.setOnClickListener(v -> {
-            for (File f : CrashReporter.listCrashFiles(this)) f.delete();
-            CrashReporter.clearLastCrash(this);
-            crashLogScreen();
-        });
-        Button back = button("返回");
-        root.addView(back);
-        crashButtons.add(back);
-        back.setOnClickListener(v -> { inCrashLog = false; settingsMenu(); });
-        crashFocus = 0;
-        applyCrashFocus(); // ★手柄/手机/遥控器统一走数据驱动焦点，进页即可操作
+        for(File file:logs){
+            Button entry=button(file.getName());entry.setSingleLine(true);entry.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+            list.addView(entry);styleOption(entry);crashButtons.add(entry);
+            entry.setOnClickListener(v->crashDetailScreen(file));
+            entry.setOnFocusChangeListener((v,has)->{
+                if(has){crashFocus=crashButtons.indexOf(v);v.requestRectangleOnScreen(new android.graphics.Rect(0,0,v.getWidth(),v.getHeight()));}
+            });
+        }
+        LinearLayout foot=new LinearLayout(this);foot.setBaselineAligned(false);foot.setGravity(Gravity.TOP);foot.setPadding(0,dp(3),0,dp(4));foot.setClipChildren(false);foot.setClipToPadding(false);
+        root.addView(foot,new LinearLayout.LayoutParams(-1,-2){{topMargin=dp(16);}});
+        Button clear=button("清除日志");foot.addView(clear,new LinearLayout.LayoutParams(dp(190),-2));
+        styleOption(clear);clear.setGravity(Gravity.CENTER);clear.setMinHeight(dp(42));
+        clear.setEnabled(logs.length>0);clear.setAlpha(logs.length>0?1f:.45f);
+        if(logs.length>0)crashButtons.add(clear);
+        clear.setOnClickListener(v->gameConfirm(tr("清除日志"),tr("确定清除全部崩溃日志？"),()->{
+            for(File file:logs)file.delete();
+            CrashReporter.clearLastCrash(this);crashLogScreen();
+        }));
+        foot.addView(new View(this),new LinearLayout.LayoutParams(dp(20),1));
+        Button back=settingBack();foot.addView(back,new LinearLayout.LayoutParams(dp(190),-2));styleOption(back);back.setGravity(Gravity.CENTER_VERTICAL|Gravity.LEFT);if(logs.length>0)crashButtons.remove(clear);crashButtons.add(back);if(logs.length>0)crashButtons.add(clear);
+        back.setOnClickListener(v->{inCrashLog=false;settingsMenu();});
+        crashFocus=0;applyCrashFocus();
     }
 
-    /** 单个崩溃日志详情：显示全文 + 复制提示。 */
+
     private void crashDetailScreen(File f) {
         crashButtons.clear(); // ★同上：详情页重建前清空
-        screen(f.getName());
+        screen(f.getName());status.setVisibility(View.GONE);
         TextView tv = text(CrashReporter.readText(f), 13);
         ScrollView sv = new ScrollView(this);
         sv.addView(tv);
         root.addView(sv, new LinearLayout.LayoutParams(-1, 0, 1));
-        Button back = button("返回");
+        Button back = settingBack();
         root.addView(back);
         crashButtons.add(back);
         crashFocus = 0;
@@ -5442,13 +7128,20 @@ public final class MainActivity extends Activity {
         ov.setClickable(true); // 吞掉背景触摸，避免穿透到下层页面
         android.widget.LinearLayout card = new android.widget.LinearLayout(this);
         card.setOrientation(android.widget.LinearLayout.VERTICAL);
-        card.setBackgroundColor(theme.cPanel);
+        boolean welcome="欢迎使用舞动TV".equals(title);
+        if(welcome)card.setBackground(menuSurface(theme.cPanel,withAlpha(theme.cText,60)));else card.setBackgroundColor(theme.cPanel);
         card.setPadding(dp(28), dp(24), dp(28), dp(24));
-        android.widget.FrameLayout.LayoutParams cpl = new android.widget.FrameLayout.LayoutParams(dp(760), -2);
+        boolean compact=phoneMode() && inCrashLog;
+        android.widget.FrameLayout.LayoutParams cpl = new android.widget.FrameLayout.LayoutParams(compact ? -1 : dp(760), -2);
+        if(compact){
+            cpl.setMargins(dp(16),dp(12),dp(16),dp(12));
+            card.setPadding(dp(18),dp(18),dp(18),dp(18));
+            card.setBackground(menuSurface(theme.cPanel,withAlpha(theme.cText,60)));
+        }
         cpl.gravity = android.view.Gravity.CENTER;
         ov.addView(card, cpl);
         if (title != null && !title.isEmpty()) {
-            TextView t = text(title, 21); t.setPadding(0, 0, 0, dp(12)); card.addView(t);
+            TextView t = text(title,welcome?26:21);if(welcome)t.setTypeface(null,android.graphics.Typeface.BOLD); t.setPadding(0, 0, 0, dp(12)); card.addView(t);
         }
         if (msg != null && !msg.isEmpty()) {
             TextView m = text(msg, 15); m.setPadding(0, 0, 0, dp(16)); card.addView(m);
@@ -5467,6 +7160,13 @@ public final class MainActivity extends Activity {
             bp.leftMargin = i > 0 ? dp(12) : 0;
             b.setOnClickListener(v -> { closeGameDialog(); if (a != null) a.run(); });
             btnRow.addView(b, bp);
+            if(welcome){
+                styleOption(b);b.setGravity(Gravity.CENTER);
+                android.graphics.drawable.StateListDrawable surface=new android.graphics.drawable.StateListDrawable();
+                surface.addState(new int[]{android.R.attr.state_selected},menuSurface(theme.cFocus,withAlpha(theme.cText,180)));
+                surface.addState(new int[0],menuSurface(theme.cBg,withAlpha(theme.cText,70)));
+                b.setBackground(surface);
+            }
             gameDialogViews.add(b);
         }
         card.addView(btnRow);
@@ -5484,7 +7184,7 @@ public final class MainActivity extends Activity {
     /** 便捷：双按钮确认框（左"确认"执行，右"取消"，默认焦点取消）。 */
     private void gameConfirm(String title, String msg, Runnable onConfirm) {
         gameDialog(title, msg, null,
-                new String[]{"确认", "取消"},
+                new String[]{tr("确认"), tr("取消")},
                 new Runnable[]{onConfirm, null});
     }
 
@@ -5594,74 +7294,26 @@ public final class MainActivity extends Activity {
         StringBuilder sb = new StringBuilder();
         sb.append("已连接手柄：").append(pads.isEmpty() ? "无（请先用蓝牙配对，或用遥控器线连接手柄）" : "");
         for (MotionController.Pad p : pads) sb.append("\n  · ").append(p.label());
-        sb.append("\n\n蓝牙配对请用下方「蓝牙搜索与配对」；配对后手柄会出现在上面，点手柄可看实时三轴角速度、设置按键。");
+        sb.append("\n\n请在系统蓝牙中配对并连接手柄。连接后可查看三轴角速度和按键设置。");
         status.setText(sb.toString());
 
         Button phone = button("手机体感（双人）");
-        Button scan = button("蓝牙搜索与配对");
+        Button scan = button("打开系统蓝牙设置");
         Button keys = button("按键设置");
-        Button back = button("返回");
+        Button back = settingBack();
         root.addView(phone); root.addView(scan); root.addView(keys); root.addView(back);
         phone.requestFocus();
         phone.setOnClickListener(v -> phoneMotionScreen());
-        scan.setOnClickListener(v -> withBtPermission(() -> motionScan()));
+        scan.setOnClickListener(v -> openSystemBluetooth());
         keys.setOnClickListener(v -> keyMapScreen());
         back.setOnClickListener(v -> settingsMenu());
     }
 
-    /** 蓝牙搜索页：显示设备名 + MAC，点按配对。 */
-    private final java.util.HashSet<String> foundMacs = new java.util.HashSet<>();
-    private void motionScan() {
-        atHome = true; inSettingsSub = true; inMotionSub = true;
-        screen("体感设置 · 蓝牙搜索");
-        status.setText("正在扫描附近蓝牙设备…\n系统蓝牙页常只显示 MAC，这里尽量显示设备名称（如 Wireless Controller）。点设备即可配对。");
-        final LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        ScrollView sv = new ScrollView(this);
-        sv.addView(box, new ScrollView.LayoutParams(-1, -2));
-        root.addView(sv, new LinearLayout.LayoutParams(-1, 0, 1));
-        Button stop = button("返回");
-        root.addView(stop);
-        stop.requestFocus();
-        stop.setOnClickListener(v -> { motion.stopScan(this); motionSettings(); });
-
-        final MotionController.BtCb[] cbh = new MotionController.BtCb[1];
-        cbh[0] = new MotionController.BtCb() {
-            @Override public void onFound(String name, String mac, boolean bonded) {
-                ui.post(() -> {
-                    if (isFinishing() || foundMacs.contains(mac)) return;
-                    foundMacs.add(mac);
-                    Button b = button(name + "\n" + mac + (bonded ? "  [已配对]" : "  · 点击配对"));
-                    b.setTag(mac);
-                    b.setOnClickListener(x -> {
-                        motion.rememberPaired(mac, name);
-                        status.setText("正在配对 " + name + " (" + mac + ")…\n如电视弹出配对确认，请用遥控器确认。");
-                        motion.pair(mac, cbh[0]);
-                    });
-                    box.addView(b);
-                });
-            }
-            @Override public void onDiscoveryFinished() {
-                ui.post(() -> status.setText("扫描完成。\n找到 " + foundMacs.size() + " 个设备；点设备配对。配对后在「体感设置」主页查看是否出现手柄。"));
-            }
-            @Override public void onBond(String mac, int state) {
-                ui.post(() -> status.append("\n配对状态 " + mac + " → " + bondStateName(state)));
-            }
-            @Override public void onError(String msg) {
-                ui.post(() -> status.setText("蓝牙错误：" + msg + "\n请确认电视蓝牙已开启。"));
-            }
-        };
-        foundMacs.clear();
-        cbh[0].onFound("", "", false); // 触发已配对设备枚举的占位（startScan 会再列一次，去重靠 foundMacs）
-        foundMacs.clear();
-        motion.startScan(this, cbh[0]);
-    }
-
-    private static String bondStateName(int state) {
-        if (state == android.bluetooth.BluetoothDevice.BOND_BONDED) return "已配对";
-        if (state == android.bluetooth.BluetoothDevice.BOND_BONDING) return "配对中";
-        if (state == android.bluetooth.BluetoothDevice.BOND_NONE) return "未配对";
-        return String.valueOf(state);
+    private void openSystemBluetooth(){
+        try{startActivity(new Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS));}
+        catch(android.content.ActivityNotFoundException failure){
+            Toast.makeText(this,tr("此设备未提供系统蓝牙设置入口"),Toast.LENGTH_LONG).show();
+        }
     }
 
     /** 按键学习页：六个导航动作，点击后按手柄任意键记录（按键经手机透传过来）。 */
@@ -5670,23 +7322,23 @@ public final class MainActivity extends Activity {
         motion.stopGyro();
         ensureMotionServer(); // 手柄连手机，按键靠 TCP 透传；学习页必须开着收帧服务
         screen("体感设置 · 按键设置");
-        status.setText("手柄连到手机后，点某一项，再按一下手柄上你想用的键，即完成绑定。\n按遥控器返回键取消学习。映射只作用于手柄，不影响电视遥控器。\n若之前用遥控器误绑过键，请先点「清除全部映射」再重新绑定。");
+        status.setText(tr("手柄连到手机后，点某一项，再按一下手柄上你想用的键，即完成绑定。\n按遥控器返回键取消学习。映射只作用于手柄，不影响电视遥控器。\n若之前用遥控器误绑过键，请先点「清除全部映射」再重新绑定。"));
         for (int i = 0; i < motion.actionCount(); i++) {
             final int a = i;
             Button b = button(motion.actionName(a) + "：" + MotionController.keyName(motion.mappedKey(a)));
             b.setOnClickListener(v -> {
                 motion.startLearning(a);
-                status.setText("正在学习【" + motion.actionName(a) + "】…\n请按一下手柄上的键（按遥控器返回键取消）。");
+                status.setText(tr("正在学习【") + motion.actionName(a) + tr("】…\n请按一下手柄上的键（按遥控器返回键取消）。"));
                 v.requestFocus();
             });
             root.addView(b);
         }
-        Button clear = button("清除全部映射");
+        Button clear = button("清除全部映射");clear.setTag("footerAction");
         clear.setOnClickListener(v -> {
             for (int i = 0; i < motion.actionCount(); i++) motion.clearMapping(i);
             keyMapScreen();
         });
-        Button back = button("返回");
+        Button back = settingBack();
         back.setOnClickListener(v -> { motion.cancelLearning(); motionSettings(); });
         root.addView(clear); root.addView(back);
         root.getChildAt(2).requestFocus();
@@ -5699,11 +7351,11 @@ public final class MainActivity extends Activity {
         screen("体感设置 · 体感测试");
         java.util.List<MotionController.Pad> pads = motion.listPads();
         if (Build.VERSION.SDK_INT < 31) {
-            status.setText("当前系统是 Android " + Build.VERSION.RELEASE + "，读取手柄陀螺仪需要 Android 12 或更高。\n按键映射功能不受影响。");
+            status.setText(tr("当前系统是 Android ") + Build.VERSION.RELEASE + tr("，读取手柄陀螺仪需要 Android 12 或更高。\n按键映射功能不受影响。"));
         } else if (pads.isEmpty()) {
-            status.setText("没有检测到已连接的手柄。\n请先用「蓝牙搜索与配对」配对，并确认手柄已连接。");
+            status.setText(tr("没有检测到已连接的手柄。\n请先在系统蓝牙中配对，并确认手柄已连接。"));
         } else {
-            status.setText("选择手柄开始体感测试：按提示左右/上下晃动，系统会按时间偏差给 A/B/C/D 判定并计分。");
+            status.setText(tr("选择手柄开始体感测试：按提示左右/上下晃动，系统会按时间偏差给 A/B/C/D 判定并计分。"));
         }
         for (final MotionController.Pad p : pads) {
             Button b = button(p.label());
@@ -5711,7 +7363,7 @@ public final class MainActivity extends Activity {
             b.setOnClickListener(v -> motionTestRun(p));
             root.addView(b);
         }
-        Button back = button("返回");
+        Button back = settingBack();
         back.setOnClickListener(v -> motionSettings());
         root.addView(back);
         root.getChildAt(root.getChildCount() - 1).requestFocus();
@@ -5754,6 +7406,7 @@ public final class MainActivity extends Activity {
     private ImageView[] selCards;                        // 角色卡立绘
     private LinearLayout[] selCardChipBoxes;             // 每张角色卡内靠下的玩家胶囊容器（竖排，贴在人物上）
     private TextView selStatusBar;                       // 已不用（顶部状态行按用户要求删除）
+    private CharSequence cameraStartLabel;
     private Button selStartBtn;                          // 底部右侧"请选择人物/舞动开始/开始欣赏"
     private Button selFavBtn;                            // 底部左侧"加入收藏/取消收藏"
     private Button selEnjoyBtn;                          // 底部"试听模式"开关
@@ -5768,9 +7421,8 @@ public final class MainActivity extends Activity {
     private boolean enjoySelected;                       // 选角页"试听模式"是否高亮开启
     private boolean allRandomSelected;                   // 选角页"全曲随机"是否高亮开启（播完随机下一首，跨选角页保持）
     private boolean sportModeOn;                         // 选角页"运动模式"是否开启：游戏画面歌词上方显示实时运动数据
-    private TextView selCountdownTv;                     // 全曲随机模式选角页的15秒倒计时提示
+    private View selCountdownView;
     private Runnable selCountdownRun;                    // 倒计时每秒刷新任务
-    private long selCountdownEndAt;                      // 倒计时结束时刻(uptimeMillis)
     private int selBottomFocus;                          // 底部功能栏焦点下标：0=收藏 1=试听模式 2=全曲随机 3=运动模式 4=PK球 5=开始
 
     // ===== PK 实时对战会话（用户12-07定稿：选角页PK球发起公开PK→等待→准备→倒计时→游戏上报→结算名次）=====
@@ -5875,14 +7527,14 @@ public final class MainActivity extends Activity {
         @Override public void onState(JSONObject r) { onRoomState(r); }
         @Override public void onMessage(JSONObject m) { onRoomMessage(m); }
         @Override public void onError(String msg, String code) {
-            ui.post(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show());
+            ui.post(() -> Toast.makeText(MainActivity.this, tr(msg), Toast.LENGTH_LONG).show());
         }
         @Override public void onConnected(JSONObject r, String token) {
             ui.post(() -> { showRoomCodePill(); roomEnterSongs(); });
         }
         @Override public void onDisconnected(String reason) {
             ui.post(() -> {
-                Toast.makeText(MainActivity.this, reason, Toast.LENGTH_LONG).show();
+                Toast.makeText(MainActivity.this, tr(reason), Toast.LENGTH_LONG).show();
                 hideRoomCodePill();
                 roomLeaveToSongs();
             });
@@ -5904,12 +7556,14 @@ public final class MainActivity extends Activity {
     private ImageView selArtBgView;                      // 选角页游戏背景图（真图，淡入替换占位）
     private Bitmap selectBgBitmap;                       // 选角页已解码的游戏背景：过场复用一次，淡出后回收（非跨页缓存）
     // 首页随机领舞者装饰卡：解码一次后常驻内存直到退出APP（与 selectBgBitmap 独立，选角页回收不影响它）
+    private final java.util.ArrayDeque<String> recentHomeHeroSongs = new java.util.ArrayDeque<>();
+    private final java.util.Random homeHeroRandom = new java.util.Random();
+    private boolean homeHeroChosen;
     private Bitmap homeHeroBg;
     private Bitmap homeHeroCoach;
     private SongRef homeHeroRef;                         // 随机到的歌曲；只随机一次，退出APP前不变
     private int homeHeroCoachIndex;                      // 选中的领舞者编号（1-based）
     private boolean homeHeroLoading;                     // 异步解码中，防止重复触发
-    private int homeHeroGen;                             // 加载代次，切页/重进首页时丢弃旧解码结果
     private ImageView selPlaceholderBg;                  // 选角页占位背景（列表页已缓存封面临时铺底，不写磁盘）
     private Bitmap gameCoverCache;                       // 选角页顺带读出的游戏包原图封面，供准备页用（比列表缩略图清晰）
     private String gameCoverCacheKey;                    // 缓存对应的歌曲标识，切歌即失效
@@ -5980,7 +7634,6 @@ public final class MainActivity extends Activity {
         selBeatOn = true;
         ui.removeCallbacks(selBeatTick);
         ui.post(selBeatTick);
-        startSongPreview(selectRef, selectGen); // ★12-11：入场完成→加载歌曲并从30秒处淡入预览
     }
     private void stopSelBeat() {
         selBeatOn = false;
@@ -6060,11 +7713,9 @@ public final class MainActivity extends Activity {
                 ipk = open(ref);
                 // 真实 BPM：musictrack markers 前两拍间隔（与 playSong 同源算法）
                 try {
-                    JSONObject track = json(ipk, ref, "musictrack.tpl.ckd").getJSONArray("COMPONENTS")
-                            .getJSONObject(0).getJSONObject("trackData").getJSONObject("structure");
-                    JSONArray marks = track.getJSONArray("markers");
-                    if (marks.length() > 1) {
-                        double beatMs = marks.getDouble(1) / 48.0 - marks.getDouble(0) / 48.0;
+                    double[] marks=readMusicTimeline(ipk,ref,false).markersMs;
+                    if(marks.length>1){
+                        double beatMs=marks[1]-marks[0];
                         if (beatMs > 100 && beatMs < 2000) bpm = (float) (60000.0 / beatMs);
                     }
                 } catch (Exception ignored) {}
@@ -6074,7 +7725,7 @@ public final class MainActivity extends Activity {
             } catch (Exception ignored) {
             } finally { if (ipk != null) try { ipk.close(); } catch (Exception ignored) {} }
 
-            if (myGen != previewGen || !inSelectScreen || audioBytes == null || audioBytes.length == 0) return;
+            if (myGen != previewGen || gen != selectGen || !inSelectScreen || audioBytes == null || audioBytes.length == 0) return;
             File tmp = null;
             MediaPlayer mp = null;
             try {
@@ -6091,12 +7742,16 @@ public final class MainActivity extends Activity {
                 final MediaPlayer finalMp = mp;
                 final float finalBpm = bpm;
                 ui.post(() -> {
-                    if (seekGen != previewGen || !inSelectScreen) {
+                    if (seekGen != previewGen || gen != selectGen || !inSelectScreen) {
                         try { finalMp.release(); } catch (Exception ignored) {}
                         deleteTemp(finalTmp);
                         return;
                     }
                     previewPlayer = finalMp; previewTempFile = finalTmp; previewBpm = finalBpm;
+                    finalMp.setOnErrorListener((player, what, extra) -> {
+                        if (previewPlayer == player) stopSongPreview();
+                        return true;
+                    });
                     try { finalMp.setVolume(0f, 0f); finalMp.setLooping(true); finalMp.start(); }
                     catch (Exception ignored) { stopSongPreview(); return; }
                     // ★12-11：预览真正起播→列表 BGM 淡出让位（不释放、不回开头）；离开时由 stopSongPreview 恢复。
@@ -6132,12 +7787,234 @@ public final class MainActivity extends Activity {
     private long selectStartMs;
 
     /** 真实评分槽：centerMs=动作中心(相对歌曲起点)，windowMs=Duration 对应毫秒，grade=A/B/C/D。 */
+    private volatile boolean experimentalRound;
     private static final class ScoreSlot {
+        String classifier;
+        ClipJudge model;
+        ClipJudge.Window samples,early,late,planarCheck,anticipated;
+        void alternatives(){
+            if(early==null){early=new ClipJudge.Window(model);late=new ClipJudge.Window(model);}
+        }
+        float bestTiming(float value,boolean camera,int minimum){
+            if(early==null||samples==null||Float.isNaN(value))return value;
+            int required=Math.max(minimum,samples.frames*3/4);
+            for(ClipJudge.Window alt:new ClipJudge.Window[]{early,late}){
+                if(alt.frames<required)continue;
+                float candidate=camera?alt.camera():alt.hand();
+                if(candidate>value){value=candidate;samples=alt;}
+            }
+            early=late=null;
+            return value;
+        }
+        long pendingTime;
+        double pendingPeak;
+        ClipJudge.Window window(){
+            if(samples==null)samples=new ClipJudge.Window(model);
+            return samples;
+        }
+        int cameraSamples,cameraGood,cameraRejected;
+        double cameraSum;
         long centerMs; long windowMs; volatile String grade;
         boolean gold;   // 黄金动作（曲谱 GoldMove=1）：命中算 2.0 权重，额外高额加分
     }
     private final ArrayList<ArrayList<ScoreSlot>> gameSlots = new ArrayList<>();
     private volatile boolean scoringActive;
+    private volatile boolean cameraRound;
+    private CameraPoseReference cameraPoseReference;
+    private int cameraReferenceCoach;
+    private final java.util.ArrayDeque<CameraPoseSample> cameraPoseHistory=new java.util.ArrayDeque<>();
+    private static final class CameraPoseSample{final long time;final float[] features;CameraPoseSample(long t,float[] f){time=t;features=f;}}
+    private static boolean coversCameraRound(CameraPoseReference pose,int role,ArrayList<ScoreSlot> slots){
+        for(ScoreSlot q:slots)
+            if(pose.covers(role,q.centerMs-q.windowMs/2,q.centerMs+q.windowMs/2))return true;
+        return false;
+    }
+    private CameraPoseReference loadCameraPoseReference(Ipk ipk,SongRef ref,int role,ArrayList<ScoreSlot> slots) throws Exception {
+        String map=ref.idxId;
+        if(map==null||map.isEmpty())map=shortMap(ref.mapDir);
+        if(map==null)return null;
+        map=map.toLowerCase(Locale.ROOT);
+        if(!map.matches("[a-z0-9_-]+"))return null;
+        // Portable DTV files carry the same reference JSON inside the package.
+        if(ipk!=null){
+            try{
+                String packageMap=json(ipk,ref,"songdesc.tpl.ckd").getJSONArray("COMPONENTS").getJSONObject(0).optString("MapName",map).toLowerCase(Locale.ROOT);
+                if(packageMap.matches("[a-z0-9_-]+"))map=packageMap;
+            }catch(Exception ignored){}
+            for(String embedded:new String[]{"camera_pose/"+map+".json","dtv/camera_pose/"+map+".json"}){
+                for(Ipk.Entry entry:ipk.entries){
+                    if(!embedded.equalsIgnoreCase(entry.path))continue;
+                    try{
+                        CameraPoseReference pose=new CameraPoseReference(ipk.read(entry,4_000_000),map);
+                        if(coversCameraRound(pose,role,slots))return pose;
+                        Log.w(TAG,"camera reference lacks usable samples "+embedded+" coach="+role);
+                    }
+                    catch(Exception bad){Log.w(TAG,"invalid camera reference "+embedded,bad);}
+                }
+            }
+        }
+        String relative="list/camera_pose/"+map+".json";
+        byte[] data=null;
+        if(localRoot!=null)data=readLibFile(relative,4_000_000);
+        if(data==null&&indexRootSmb!=null){
+            try{SmbFile file=new SmbFile(indexRootSmb,relative);if(file.exists())data=readAll(file.getInputStream(),4_000_000);}
+            catch(Exception ignored){}
+        }
+        if(data==null&&webdavCfg!=null){try{data=webdavCfg.readSmall(relative);}catch(Exception ignored){}}
+        if(data==null&&currentTreeUri!=null){
+            Uri file=findLocalUri(currentTreeUri,relative);
+            if(file!=null)try{data=readAll(getContentResolver().openInputStream(file),4_000_000);}catch(Exception ignored){}
+        }
+        if(data==null)return null;
+        CameraPoseReference pose=new CameraPoseReference(data,map);
+        return coversCameraRound(pose,role,slots)?pose:null;
+    }
+
+    private long cameraScoredThroughMs=Long.MIN_VALUE;
+    private static final long CAMERA_RESULT_GRACE_MS=70;
+    private final ClipJudge.WristTrack wristTrack=new ClipJudge.WristTrack();
+    private synchronized void clearCameraPoseHistory(){
+        wristTrack.clear();
+        cameraPoseHistory.clear();
+        cameraScoredThroughMs=Long.MIN_VALUE;
+    }
+
+    private synchronized void onCameraPoseScore(float[][] pose,long sampled,float aspect,float[][] spatial){
+        if(!cameraRound||!scoringActive||showPause||videoBufferingPausedAudio||gameSlots.isEmpty()||audio==null)return;
+        long age=SystemClock.elapsedRealtime()-sampled;
+        if(age>350||age< -100)return;
+        long position=audioClockMs;
+        long anchor=clockReadAt;
+        if(Math.abs(sampled-anchor)<=400)position+=sampled-anchor;
+        if(position<SONG_INTRO_SKIP_MS)return;
+        poseLog.add(position,sampled,age,aspect,pose,spatial);
+        cameraScoredThroughMs=Math.max(cameraScoredThroughMs,position);
+        if(cameraPoseReference==null){
+            long crop=ClipJudge.cropMask(pose);
+            float[] joints=ClipJudge.visible(ClipJudge.skeleton(pose,aspect,spatial),crop);
+            wristTrack.update(joints,position);
+            ClipJudge.visible(joints,crop); // tracker must not restore an out-of-frame wrist
+            float[] projected=spatial==null?null:ClipJudge.visible(ClipJudge.skeleton(pose,aspect),crop);
+            for(ScoreSlot q:gameSlots.get(0)){
+                long half=q.windowMs/2,phase=position-q.centerMs+half;
+                long slack=Math.min(100,q.windowMs/6);
+                if(q.model==null||q.grade!=null||phase< -Math.max(slack,ClipJudge.Window.leadMs(half))||phase>2*half+slack)continue;
+                long lead=ClipJudge.Window.leadMs(half);
+                if(lead>slack&&phase+lead<=2*half){
+                    if(q.anticipated==null)q.anticipated=new ClipJudge.Window(q.model);
+                    q.anticipated.pose(joints,phase+lead,half,crop);
+                }
+                if(phase< -slack)continue;
+                if(phase>=0&&phase<=2*half){
+                    if(wristTrack.corrected)q.window().repairs++;
+                    q.window().reviewTransition=true;
+                    q.window().pose(joints,phase,half,crop);
+                    if(projected!=null){
+                        if(q.planarCheck==null)q.planarCheck=new ClipJudge.Window(q.model);
+                        q.planarCheck.pose(projected,phase,half,crop);
+                    }
+                }
+                q.alternatives();
+                if(phase+slack<=2*half)q.early.pose(joints,phase+slack,half,crop);
+                if(phase>=slack)q.late.pose(joints,phase-slack,half,crop);
+            }
+            return;
+        }
+        if(ClipJudge.cropMask(pose)<0){
+            cameraPoseHistory.clear();
+            for(ScoreSlot slot:gameSlots.get(0))
+                if(slot.grade==null&&Math.abs(position-slot.centerMs)<=slot.windowMs/2)slot.cameraRejected++;
+            return;
+        }
+        float[] features=CameraPoseReference.features(pose,aspect);
+        if(!cameraPoseHistory.isEmpty()&&position<cameraPoseHistory.peekLast().time)cameraPoseHistory.clear();
+        while(!cameraPoseHistory.isEmpty()&&position-cameraPoseHistory.peekFirst().time>260)cameraPoseHistory.removeFirst();
+        CameraPoseSample previous=cameraPoseHistory.peekFirst();if(previous!=null&&position-previous.time<120)previous=null;
+        float similarity=cameraPoseReference.evaluate(cameraReferenceCoach,position,features,previous==null?null:previous.features,previous==null?0:previous.time,castRound?120:0);
+        cameraPoseHistory.addLast(new CameraPoseSample(position,features));
+        while(cameraPoseHistory.size()>8)cameraPoseHistory.removeFirst();
+        if(similarity<0)return;
+        for(ScoreSlot slot:gameSlots.get(0)){
+            if(slot.grade!=null)continue;
+            long start=slot.centerMs-slot.windowMs/2,end=slot.centerMs+slot.windowMs/2;
+            if(position<start)break;
+            if(position>end)continue;
+            slot.cameraSamples++;slot.cameraSum+=similarity;
+            if(similarity>=.60f)slot.cameraGood++;
+        }
+    }
+
+    private synchronized void finalizeCameraSlots(long position,boolean finished){
+        if(!cameraRound||gameSlots.isEmpty())return;
+        for(ScoreSlot slot:gameSlots.get(0)){
+            if(slot.grade!=null)continue;
+            long end=slot.centerMs+slot.windowMs/2;
+            if(slot.model!=null)end+=Math.min(100,slot.windowMs/6);
+            if(!finished && (position<end || (cameraScoredThroughMs<end && position<end+CAMERA_RESULT_GRACE_MS)))continue;
+            int count=slot.cameraSamples;
+            int minimum=(int)Math.max(2,slot.windowMs/420);
+            double mean=count==0?0:slot.cameraSum/count,good=count==0?0:slot.cameraGood/(double)count;
+            String grade;
+            if(count<minimum||slot.cameraRejected*2>=count)grade="X";
+            else if(slot.gold&&mean>=.64&&good>=.43)grade="Y";
+            else if(mean>=.67&&good>=.48)grade="A";
+            else if(mean>=.57&&good>=.35)grade="B";
+            else if(mean>=.49&&good>=.27)grade="C";
+            else if(mean<.36||(mean<.43&&good<=.10))grade="X";
+            else grade="D";
+            String details="";
+            if(slot.model!=null){
+                count=slot.samples==null?0:slot.samples.frames;
+                mean=count<minimum?0:slot.samples.camera();
+                String timing="center";
+                if(count>=minimum && !"excess_crop".equals(slot.samples.reason) && slot.samples.motion>=.035f && slot.samples.accepted>=2){
+                    int required=Math.max(minimum,(count*3+3)/4);
+                    for(ClipJudge.Window alt:new ClipJudge.Window[]{slot.early,slot.late,slot.planarCheck}){
+                        if(alt==null||alt.frames<required||alt.accepted<3)continue;
+                        float candidate=alt.camera();
+                        if(alt==slot.planarCheck){
+                            if(alt.bestResponse<=alt.threshold()||alt.coverage<.70f||alt.strongestArm<=0)continue;
+
+                        }
+                        if(candidate>mean){mean=candidate;slot.samples=alt;
+                            timing=alt==slot.early?"early":alt==slot.late?"late":"projected";}
+                    }
+                }
+                if(mean==0&&count>=minimum){
+                    float credit=slot.samples.anticipatedCredit(slot.anticipated);
+                    float partial=slot.samples.partialMotion();
+                    if(partial>credit){mean=partial;slot.samples.reason="partial_motion";}
+                    else if(credit>0){mean=credit;slot.samples=slot.anticipated;timing="anticipated";}
+                }
+                if(mean==0&&count>=minimum)mean=slot.samples.reviewMiss();
+                slot.early=slot.late=slot.planarCheck=slot.anticipated=null;
+                grade=ClipJudge.grade((float)mean,slot.gold);
+                ClipJudge.Window w=slot.samples;
+                details=" clip="+slot.classifier.substring(slot.classifier.lastIndexOf('/')+1)
+                    +" timing="+timing+" reason="+(count<minimum?"few_frames":w.reason)
+                    +(w==null?"":" xyz="+w.spatialFrames+" partial="+w.partialFrames+" invalid="+w.invalidFrames
+                    +" motion="+w.motion+" coverage="+w.coverage+w.diagnostic()+w.trace());
+                slot.samples=null;
+            }
+            slot.grade=grade;
+            String rec=(slot.model==null?"src=CAMERA_POSE":"src=GESTURE_WRIST_TEST")+" coach=0 center="+slot.centerMs+" samples="+count+" similarity="+String.format(Locale.US,"%.3f",mean)+(slot.model==null?" good="+String.format(Locale.US,"%.2f",good):"")+" gold="+slot.gold+" grade="+grade+details;
+            Log.i(TAG,"JUDGELOG "+rec);
+            synchronized(judgeLogBuf){judgeLogBuf.append(rec).append('\n');}
+            final String result=grade;final long center=slot.centerMs;
+            ui.post(()->{
+                if(!cameraRound||gameSlots.isEmpty())return;
+                long now=SystemClock.uptimeMillis();int realScore=calcScore(gameSlots.get(0));
+                liveGrade=result;liveGradeAtMs=now;judgeMarkAtMs=center;judgeMarkGrade=result;judgeMarkUiAt=now;
+                if("Y".equals(result))edgeBurstAtMs=now;
+                for(SimPlayer player:simPlayers)if(player.scoreSlot==0){
+                    player.score=realScore;
+                    if(now-player.lastGradeShowMs>=500){player.lastGradeShowMs=now;player.grade=result;player.gradeAtMs=now;}
+                }
+                if(timeline!=null)timeline.invalidate();
+            });
+        }
+    }
+
     private boolean inScoreScreen;
     private Runnable scoreCountdownRun;                // 评分页 15 秒自动返回选歌
     private ImageView scoreCountdownTv; // 评分页倒计时：与左上标题同源位图（主题色+阴影），每秒重绘
@@ -6247,7 +8124,7 @@ public final class MainActivity extends Activity {
         inPhoneMotion = true;
         screen("体感设置 · 手机体感（双人）");
         String ip = CrashLogServer.localIp(this);
-        status.setText("电视 IP：" + ip + "\n端口：" + MotionServer.PORT
+        status.setText(tr("电视 IP：") + ip + tr("\n端口：") + MotionServer.PORT
                 + "\n\n在手机控制器 APP 里填入上面这个 IP 并连接。\n模式A手机晃动、模式B手柄中转都支持，手机选角色后即可开始。");
 
         pmConn = text("服务状态：启动中…", 16);
@@ -6259,8 +8136,8 @@ public final class MainActivity extends Activity {
         pmTip.setTextColor(theme.cMuted);
         root.addView(pmTip);
 
-        Button start = button("开始接收");
-        Button back = button("返回");
+        Button start = button("开始接收");start.setTag("footerAction");
+        Button back = settingBack();
         root.addView(start); root.addView(back);
         start.requestFocus();
         start.setOnClickListener(v -> startPhoneMotion());
@@ -6305,7 +8182,7 @@ public final class MainActivity extends Activity {
         } catch (Exception e) {
             bandServer = null;
             ui.post(() -> {
-                if (bandStatusView != null) bandStatusView.setText("服务启动失败：" + e.getMessage());
+                if (bandStatusView != null) bandStatusView.setText(tr("服务启动失败：") + e.getMessage());
             });
         }
     }
@@ -6331,7 +8208,7 @@ public final class MainActivity extends Activity {
         String ip = CrashLogServer.localIp(this);
         int connected = 0;
         for (SelPlayer p : selPlayers) if ("BAND".equals(p.src)) connected++;
-        bandStatusView.setText("服务已启动，等待手环扫码连接…\n"
+        bandStatusView.setText(tr("服务已启动，等待手环扫码连接…\n")
                 + "连接数：" + connected + "    本机 IP：" + (ip == null ? "未连接 Wi-Fi" : ip));
     }
 
@@ -6342,7 +8219,7 @@ public final class MainActivity extends Activity {
                 @Override public void onClient(String info) {
                     ui.post(() -> {
                         padConnInfo = info;
-                        if (pmConn != null) pmConn.setText("连接：" + info);
+                        if (pmConn != null) pmConn.setText(tr("连接：") + info);
                     });
                 }
                 @Override public void onHello() {
@@ -6357,14 +8234,80 @@ public final class MainActivity extends Activity {
                     // 手机主动请求同步（点同步按钮/连上兜底）：下发电视卡库。
                     ui.post(() -> {
                         android.widget.Toast.makeText(MainActivity.this,
-                                "同步中", android.widget.Toast.LENGTH_SHORT).show();
+                                tr("同步中"), android.widget.Toast.LENGTH_SHORT).show();
                         pushCardsToPhone();
                     });
+                }
+                @Override public void onCameraReady(int token) {
+                    ui.post(() -> {
+                        if(cameraPlayerPid!=LOCAL_CAMERA_PID && token==cameraSessionToken && token!=0 && !cameraCalibrated
+                                && cameraPoseState==1 && SystemClock.elapsedRealtime()-cameraCalibrationAt>=5000) {
+                            cameraCalibrated=true;
+                            clearCameraCalibrationView();
+                            if(!showPause&&!inPlaySession&&!active){
+                                if(inSelectScreen&&selectRef!=null&&!supportsCamera(selectRef))exitSelectScreen();
+                                else if(isSongGridPage()&&currentRefs!=null)showSongs(currentRefs,currentLabel);
+                                else if(isFavGridPage())favoritesScreen();
+                            }
+                            pushCameraState();
+                            final int readyToken=token;
+                            ui.postDelayed(()->{
+                                if(cameraSessionToken==readyToken&&cameraCalibrated&&cameraPoseState==1)
+                                    showCameraStatus("摄像头体感连接成功");
+                            },CAMERA_HINT_SLIDE_MS);
+                        }
+                    });
+                }
+                @Override public void onCameraRequest(int pid) {
+                    ui.post(() -> {
+                        if(phoneNeedsExternalDisplay() || pid<=0 || pid==LOCAL_CAMERA_PID || !cameraEligible())return;
+                        if(inSelectScreen)for(SelPlayer p:selPlayers)
+                            if(!"PHONE".equals(p.src)||p.pid!=pid)return;
+                        stopLongPressNav();
+                        hideCameraFeedback(true);
+                        cameraSessionToken=++cameraSequence;
+                        cameraPlayerPid=pid;
+                        cameraCalibrated=false;cameraPoseState=0;
+                        cameraCalibrationAt=SystemClock.elapsedRealtime();
+                        cameraLastFrame=cameraLastPerson=cameraCalibrationAt;
+                        cameraGestures.reset();
+                        cancelSelectCountdown();
+                        showCameraCalibrationProgress(0,"请在手机镜头前站好");
+                        pushCameraState();
+                    });
+                }
+                @Override public void onCameraProgress(int token,int progress,String status) {
+                    ui.post(() -> {if(cameraPlayerPid!=LOCAL_CAMERA_PID&&token!=0&&token==cameraSessionToken&&!cameraCalibrated)
+                        showCameraCalibrationProgress(progress,status);});
+                }
+                @Override public void onCameraRecalibrate(int pid,int token){
+                    ui.post(()->{
+                        if(token==0||token!=cameraSessionToken||pid!=cameraPlayerPid)return;
+                        if(active&&!showPause)showPauseOverlay();
+                        if(songLoading)return;
+                        cameraSessionToken=++cameraSequence;
+                        cameraCalibrated=false;
+                        cameraPoseState=0;
+                        cameraCalibrationAt=SystemClock.elapsedRealtime();
+                        cameraLastFrame=cameraLastPerson=cameraCalibrationAt;
+                        cameraGestures.reset();
+                        removeCameraHandCursor();
+                        clearCameraPoseHistory();
+                        hideCameraBoundary();
+                        showCameraCalibrationProgress(0,"请在手机镜头前站好");
+                        pushCameraState();
+                    });
+                }
+                @Override public void onCameraCancel(int token) {
+                    ui.post(() -> {if(cameraPlayerPid!=LOCAL_CAMERA_PID&&token!=0&&token==cameraSessionToken)endCameraSession(true);});
+                }
+                @Override public void onCameraPose(int pid,int token,int state,float[][] pose,long when,long sampled,float aspect,float[][] spatial){
+                    if(pid!=LOCAL_CAMERA_PID)handleHostCameraPose(pid,token,state,pose,when,sampled,aspect,spatial);
                 }
                 @Override public void onSelect(String src, int coach, int pid, String name, int color, String avatar, String cardId) {
                     // 判定自测指令：name="__AUTOJUDGE__"，播放中随时触发，按真实评分槽时间自动挥手
                     if ("__AUTOJUDGE__".equals(name)) { ui.post(() -> {
-                        Toast.makeText(MainActivity.this, "判定自测触发", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(MainActivity.this, tr("判定自测触发"), Toast.LENGTH_SHORT).show();
                         maybeStartAutoJudge();
                     }); return; }
                     ui.post(() -> onPlayerSelect(src, coach, pid, name, color, avatar, cardId));
@@ -6411,7 +8354,7 @@ public final class MainActivity extends Activity {
                     int coach = scoringActive ? scoreSlotOf(src, padId) : coachOf(src, padId);
                     padCoach = coach;
                     if (coach < 0) return;
-                    if (scoringActive) onGameFrame(coach, gx, gy, gz, tsTv);
+                    if (scoringActive) onGameFrame(coach, gx, gy, gz, tsTv,ax,ay,az,src);
                     else if (pmRunning) onPhoneFrame(coach, gx, gy, gz);
                 }
             };
@@ -6430,8 +8373,10 @@ public final class MainActivity extends Activity {
                 @Override public void onClient(String info) {}
                 @Override public void onHello() {}
                 @Override public void onSelect(String src, int coach, int pid, String name, int color, String avatar, String cardId) {}
-                @Override public void onKey(String src, int pid, int kc, int action) {}
-                @Override public void onFrame(String src, int coach, int pid, long tsTv, float gx, float gy, float gz, float ax, float ay, float az) {}
+                @Override public void onKey(String src, int pid, int kc, int action) {
+                    if(cameraSessionToken!=0)return;}
+                @Override public void onFrame(String src, int coach, int pid, long tsTv, float gx, float gy, float gz, float ax, float ay, float az) {
+                    if(cameraSessionToken!=0||cameraRound)return;}
                 @Override public void onCardsSync(String cardsJson) {}
                 @Override public void onCardDel(String cardId) {}
                 @Override public void onBind(String key, int pid, String cardId, String name, int color, String avatar) {}
@@ -6508,6 +8453,7 @@ public final class MainActivity extends Activity {
                     boolean roomSel = roomInSelect && roomClient != null && roomClient.isInRoom() && !inRoomGame;
                     motionServer.pushUiState(page, songSortMode(), songSortReverse(),
                             sportModeOn, pkReady, fav, multiGroup, roomSong, roomHost, roomSel);
+                    updateCameraMode();pushCameraState();
                 }
             } catch (Exception ignored) {}
             ui.postDelayed(this, 600);
@@ -6567,16 +8513,22 @@ public final class MainActivity extends Activity {
         @Override public void run() {
             if (keyHintView == null) return;
             boolean songs = isSongGridPage() || isFavGridPage();
-            boolean sel = inSelectScreen;
-            if (!songs && !sel) {
+            boolean sel=inSelectScreen;
+            boolean cameraMenu=cameraSessionToken!=0&&cameraModePhase()>=3;
+            if(!cameraMenu&&(cameraSessionToken!=0||(!songs&&!sel))){
                 ui.removeCallbacks(keyHintHide);
                 keyHintView.animate().cancel();
                 keyHintView.setVisibility(View.GONE);
-                ui.postDelayed(this, 600);
+                ui.postDelayed(this,600);
                 return;
             }
-            String[] arr = sel ? KEY_HINTS_SEL : KEY_HINTS_SONG;
-            keyHintView.setText(arr[keyHintIdx % arr.length]);
+            if(cameraMenu){
+                ArrayList<String> hints=cameraPageHints();
+                keyHintView.setText(hints.get(keyHintIdx%hints.size()));
+            }else{
+                String[] hints=sel?KEY_HINTS_SEL:KEY_HINTS_SONG;
+                keyHintView.setText(tr(hints[keyHintIdx%hints.length]));
+            }
             keyHintIdx++;
             keyHintView.setVisibility(View.VISIBLE);
             keyHintView.animate().cancel();
@@ -6600,15 +8552,28 @@ public final class MainActivity extends Activity {
         songSortHintView.animate().alpha(0f).setDuration(300).withEndAction(this::postSortHintTick).start();
     };
     private final Runnable sortHintTick = () -> {
-        if (songSortHintView == null || songSortHintView.getParent() == null) return;
-        if (isFavGridPage()) {
+        if(songSortHintView==null||!songSortHintView.isAttachedToWindow())return;
+        boolean favorites=isFavGridPage();
+        if(!favorites&&!isSongGridPage()){ui.removeCallbacks(sortHintHide);return;}
+        boolean camera=this.cameraSessionToken!=0;
+        if(camera&&cameraModePhase()<3){
             ui.removeCallbacks(sortHintHide);
-            songSortHintView.setText(FAV_SORT_HINT);
+            songSortHintView.animate().cancel();
+            songSortHintView.setText("");
+            return;
+        }
+        if(favorites&&!camera){
+            ui.removeCallbacks(sortHintHide);
+            songSortHintView.setText(tr(FAV_SORT_HINT));
             songSortHintView.setAlpha(1f);
             return;
         }
-        if (!isSongGridPage()) { ui.removeCallbacks(sortHintHide); return; }
-        songSortHintView.setText(SORT_HINTS_SONG[sortHintIdx % SORT_HINTS_SONG.length]);
+        if(camera){
+            ArrayList<String> hints=cameraPageHints();
+            songSortHintView.setText(hints.get(sortHintIdx%hints.size()));
+        }else{
+            songSortHintView.setText(tr(SORT_HINTS_SONG[sortHintIdx%SORT_HINTS_SONG.length]));
+        }
         sortHintIdx++;
         songSortHintView.animate().cancel();
         songSortHintView.setAlpha(0f);
@@ -6619,8 +8584,8 @@ public final class MainActivity extends Activity {
     private void startPhoneMotion() {
         pmArmed = true;
         ensureMotionServer();
-        if (pmConn != null) pmConn.setText("服务已启动，等待手机连接…\n端口 " + MotionServer.PORT);
-        if (pmTip != null) pmTip.setText("等待手机连接…");
+        if (pmConn != null) pmConn.setText(tr("服务已启动，等待手机连接…\n端口 ") + MotionServer.PORT);
+        if (pmTip != null) pmTip.setText(tr("等待手机连接…"));
     }
 
     private void stopPhoneMotion() {
@@ -6637,8 +8602,8 @@ public final class MainActivity extends Activity {
             pmShaking[c] = false; pmMag[c] = 0;
             for (int i = 0; i < TEST_SLOTS; i++) pmGrades[c][i] = null;
         }
-        if (pmConn != null) pmConn.setText("已连接：双人判定进行中");
-        if (pmTip != null) pmTip.setText("测试开始，判定线到点时晃动（前导 2.5 秒 / 共 12 个动作）");
+        if (pmConn != null) pmConn.setText(tr("已连接：双人判定进行中"));
+        if (pmTip != null) pmTip.setText(tr("测试开始，判定线到点时晃动（前导 2.5 秒 / 共 12 个动作）"));
         ui.removeCallbacks(pmTestTick);
         ui.post(pmTestTick);
     }
@@ -6655,7 +8620,7 @@ public final class MainActivity extends Activity {
         ArrayList<ScoreSlot> slots = gameSlots.get(0);
         long now = 0;
         try { now = audio != null ? audio.getCurrentPosition() : 0; } catch (Exception ignored) {}
-        Toast.makeText(this, "判定自测：自动挥手 " + slots.size() + " 次", Toast.LENGTH_LONG).show();
+        Toast.makeText(this, tr("判定自测：自动挥手 ") + slots.size() + tr(" 次"), Toast.LENGTH_LONG).show();
         for (final ScoreSlot s : slots) {
             final long delay = s.centerMs - now;
             if (delay < -50) continue;
@@ -6699,12 +8664,18 @@ public final class MainActivity extends Activity {
     /** 真实歌曲评分：收到 m 帧→只要检测到手机角速度有变化（任意方向、不看角度）就按变化时刻判给最近评分槽。
      *  不再等挥手结束、不再追"最用力"的峰值时刻：体感只负责报告"这个时间点手机动了"，时间点对上就算命中。 */
     private void onGameFrame(int coach, float gx, float gy, float gz) {
-        onGameFrame(coach, gx, gy, gz, 0L);
+        if(cameraRound)return;
+        onGameFrame(coach, gx, gy, gz, 0L,0,0,0);
     }
 
-    private synchronized void onGameFrame(int coach, float gx, float gy, float gz, long sample) {
+    private void onGameFrame(int coach, float gx, float gy, float gz, long sample,float ax,float ay,float az) {
+        onGameFrame(coach,gx,gy,gz,sample,ax,ay,az,"PAD");
+    }
+
+    private synchronized void onGameFrame(int coach, float gx, float gy, float gz, long sample,float ax,float ay,float az,String inputSource) {
+        if(cameraRound)return;
         // 暂停期间音频 getCurrentPosition 冻结在某一值，若继续判定会把所有挥手判给同一槽→全是假 D。
-        if (!scoringActive || showPause || audio == null || coach < 0 || coach >= scoreNumCoach
+        if (!scoringActive || showPause || videoBufferingPausedAudio || audio == null || coach < 0 || coach >= scoreNumCoach
                 || coach >= gShaking.length || coach >= gameSlots.size()) return;
         // 取三轴角速度模长：按动作时机和峰值幅度评分。
         double mag = Math.sqrt(gx * gx + gy * gy + gz * gz);
@@ -6716,6 +8687,21 @@ public final class MainActivity extends Activity {
         long age = SystemClock.elapsedRealtime() - sample;
         if (sample > 0 && age >= -25 && age <= 350 && Math.abs(sample - anchor) <= 400)
             pos += sample - anchor;
+        if(experimentalRound&&pos>=SONG_INTRO_SKIP_MS){
+            for(ScoreSlot q:gameSlots.get(coach)){
+                long delta=pos-q.centerMs;
+                if(q.model!=null&&q.grade==null&&Math.abs(delta)<=q.windowMs/2){
+                    double phase=.5+delta/(double)q.windowMs;
+                    q.window().acceleration(pos,phase,ax,ay,az,mag,inputSource);
+                    if(castRound){
+                        q.alternatives();
+                        double slack=Math.min(.25,80.0/q.windowMs);
+                        if(phase+slack<=1)q.early.acceleration(pos,phase+slack,ax,ay,az,mag,inputSource);
+                        if(phase>=slack)q.late.acceleration(pos,phase-slack,ax,ay,az,mag,inputSource);
+                    }
+                }
+            }
+        }
         // ★用户定稿(12-06)：前5秒动作图不显示、评分槽也不创建(SONG_INTRO_SKIP_MS)，
         // 这段时间的挥手一律忽略——不归槽、不记DISCARD、不计起手、不弹判定，
         // 避免保护期内的挥手被判给5秒后第一个槽、把那个槽坑成"补判失误"。
@@ -6756,7 +8742,7 @@ public final class MainActivity extends Activity {
         if (!gShaking[coach] && mag >= SHAKE_ON) {
             gShaking[coach] = true;
             gShakeStart[coach] = pos;
-            
+
             gShakePeak[coach] = mag;
             diagShakeStarts++;
             if (coach < diagMagTriggered.length) diagMagTriggered[coach] = true;
@@ -6776,13 +8762,15 @@ public final class MainActivity extends Activity {
      *  补判点=centerMs + 1.5×window（与误触丢弃阈值一致）：越过此刻的挥手本来就会被 DISCARD，
      *  所以仍未判的槽不可能再被有效挥手命中，安全地定为失误。演示模式挥手在 centerMs 已判，不受影响。 */
     private synchronized void checkMissedSlots(long pos) {
-        if (!scoringActive || showPause || inScoreScreen) return;
+        if (!scoringActive || showPause || videoBufferingPausedAudio || inScoreScreen) return;
+        if(cameraRound){finalizeCameraSlots(pos,false);return;}
+        if(experimentalRound)finishModels(pos);
         for (int c = 0; c < gameSlots.size(); c++) {
             ArrayList<ScoreSlot> slots = gameSlots.get(c);
             if (slots == null) continue;
             for (ScoreSlot s : slots) {
-                if (s.grade != null) continue;
-                long window = MotionController.acceptMs(s.windowMs);
+                if (s.grade != null || s.model!=null) continue;
+                long window = MotionController.acceptMs(s.windowMs)+(castRound?80:0);
                 if (pos <= s.centerMs + window + 350) continue;
                 if (gShaking[c] && Math.abs(gShakeStart[c] - s.centerMs) <= window && pos - gShakeStart[c] <= 1250) continue; // 窗口还没过完，再等等
                 s.grade = "X";                                         // 失误：0 分
@@ -6830,14 +8818,12 @@ public final class MainActivity extends Activity {
         if (slots == null || slots.isEmpty()) return 0;
         double got = 0, max = 0;
         for (ScoreSlot s : slots) {
-            String g = s.grade;
-            // ★用户定稿(12-06 17:40 试验版)：ABCDE五档——A/B/C加分、D不加分(0)、E失误扣分(-5)。
-            // E 也占分母(不再 continue)，否则扣分无处体现；未判(null)占分母得0分保证开局从0爬升。
-            got += MotionController.points(g) / 10.0;  // null=0 / D=0 / E=-0.5(扣分)
+            // 所有模式失误计零，仍保留该动作的满分权重。
+            got += MotionController.points(s.grade) / 10.0;
             max += s.gold ? 2.0 : 1.0;                 // 该槽满权重（黄金2.0）
         }
         if (max <= 0) return 0;
-        // 全完美+黄金全中=13333；扣分可能让 got 为负，clamp 到 0 防止负分。
+        // 全完美+黄金全中=13333。
         int score = (int) Math.round(SONG_MAX_SCORE * got / max);
         return Math.max(0, score);
     }
@@ -6894,12 +8880,14 @@ public final class MainActivity extends Activity {
         if (!active) return;
         if (enjoyMode) { returnToSongs(); return; } // 纯欣赏不评分，保险起见直接回列表
         // 歌曲在挥动途中结束时保留最后一次有效起手。
-        if (scoringActive) {
+        if (scoringActive&&cameraRound)finalizeCameraSlots(Long.MAX_VALUE,true);
+        else if (scoringActive) {
             for (int i=0; i<gameSlots.size() && i<gShaking.length; i++) {
                 if (gShaking[i]) { gShaking[i]=false; judgeGameSlot(i,gShakeStart[i],gShakePeak[i]); }
             }
         }
-        flushJudgeLog(); // 播完也落盘，覆盖“未暂停直接结算”的情况
+        if(scoringActive&&experimentalRound&&!cameraRound)finishModels(Long.MAX_VALUE);
+        flushJudgeLog(true); // 播完也落盘，覆盖“未暂停直接结算”的情况
         scoringActive = false;
         stopLocalPadGyro(); // ★PAD版：停掉本机手柄陀螺仪采集
         // 没挥手的槽补判为 E/X（0 分），不再补成 D（4 分）——否则白送分把本局分数抬高，
@@ -6986,7 +8974,8 @@ public final class MainActivity extends Activity {
                     final String nickname = pc != null ? pc.name : sp.name;
                     final String biliUid = pc != null ? pc.biliUid : "";
                     final String avatar = pc != null ? pc.avatar : sp.avatar;
-                    final String reportTitle = nickname;
+                    final SongRef reportRef = playingRef;
+                    final String reportTitle = songName;
                     // ★防重：每条成绩生成一次全局唯一编号，先随成绩一起落盘；超时/网络错误/
                     // 后台未启用歌曲重试时，始终沿用同一 submission_id + song_id + player_id + score。
                     final String submissionId = java.util.UUID.randomUUID().toString();
@@ -6996,7 +8985,7 @@ public final class MainActivity extends Activity {
                         ScoreApi.Result rr = ScoreApi.submit(submissionId, songId, playerId, finalScore,
                                 nickname, biliUid, avatar);
                         // ★0.1007：提交后做未知资料上报（玩到才上报，失败静默）。
-                        reportUnknownAfterPlay(songId, reportTitle);
+                        reportUnknownAfterPlay(songId, reportRef, reportTitle);
                         if (rr != null && rr.ok) {
                             removePendingSubmit(submissionId); // 201 首次 / 200 duplicate 均结束
                         } else if (rr != null && rr.httpCode == 409) {
@@ -7342,6 +9331,32 @@ public final class MainActivity extends Activity {
     /** 把一次晃动（起点时刻）判给时间上最近的评分槽（按球判，不按“未判槽”逐个吃）。
      *  关键修复：不能跳过已判槽去找下一个未判槽——那样一旦开头误触占了 slot0，
      *  后面每次正确挥手都被推给更靠后的槽，偏差滚雪球（明明差6ms却判到-19000ms的槽）。 */
+    private synchronized void finishModels(long pos){
+        for(int c=0;c<gameSlots.size();c++){
+            ArrayList<ScoreSlot> rows=gameSlots.get(c);
+            for(int i=0;i<rows.size();i++){
+                ScoreSlot q=rows.get(i);
+                if(q.model==null||q.grade!=null||pos<q.centerMs+q.windowMs/2+80)continue;
+                float value=q.samples==null?Float.NaN:q.bestTiming(q.samples.hand(),false,3);
+                float peakGyro=q.samples==null?0:q.samples.peak;
+                if(q.samples!=null)
+                    Log.i(TAG,"IMU_MATCH center="+q.centerMs+" frames="+q.samples.frames+" raw="+q.samples.rawScore+" corr="+q.samples.correlation+" score="+value+" input="+q.samples.source+" distance="+q.samples.distance+" base="+q.samples.baseScore+" energyRatio="+q.samples.energyRatio+" roughness="+q.samples.roughness+" prior="+q.samples.beforeDevice);
+                synchronized(judgeLogBuf){
+                    judgeLogBuf.append("msm track=").append(c).append(" center=").append(q.centerMs)
+                            .append(" frames=").append(q.samples==null?0:q.samples.frames)
+                            .append(" peak=").append(peakGyro).append(" match=").append(value).append('\n');
+                }
+                q.samples=null;
+                if(Float.isNaN(value)){
+                    q.model=null;
+                    if(q.pendingPeak>0)judgeGameSlot(c,q.pendingTime,q.pendingPeak);
+                }else{
+                    Log.i(TAG,"MSM_XYZ_TEST coach="+c+" center="+q.centerMs+" value="+value);
+                    applyHandGrade(c,q.pendingPeak>0?q.pendingTime:q.centerMs,peakGyro,i,q,ClipJudge.grade(value,q.gold));
+                }
+            }
+        }
+    }
     private void judgeGameSlot(int coach, long shakeMs, double peak) {
         if (coach < 0 || coach >= gameSlots.size()) return;
         ArrayList<ScoreSlot> slots = gameSlots.get(coach);
@@ -7353,10 +9368,14 @@ public final class MainActivity extends Activity {
             if (d < bestDelta) { bestDelta = d; best = i; }
         }
         ScoreSlot s = slots.get(best);
+        if(s.model!=null){
+            if(s.grade==null&&peak>s.pendingPeak){s.pendingTime=shakeMs;s.pendingPeak=peak;}
+            return;
+        }
         long signed = shakeMs - s.centerMs;
         // 挥手离最近的球太远（超出“全 C 档”=窗口1.5倍）视为误触/乱挥，直接丢弃，
         // 绝不占用任何槽，避免级联错位。
-        long maxAccept = MotionController.acceptMs(s.windowMs);
+        long maxAccept = MotionController.acceptMs(s.windowMs)+(castRound?80:0);
         if (bestDelta > maxAccept) {
             String rec = "src=" + lastFrameSrc + " coach=" + coach + " slot=" + best
                     + " center=" + s.centerMs + " shake=" + shakeMs + " delta=" + signed
@@ -7365,9 +9384,9 @@ public final class MainActivity extends Activity {
             synchronized (judgeLogBuf) { judgeLogBuf.append(rec).append('\n'); }
             return;
         }
-        String ng = MotionController.grade(bestDelta, s.windowMs);
+        String ng = MotionController.grade(Math.max(0,bestDelta-(castRound?80:0)), s.windowMs);
         // ★用户定稿(12-06 17:40 试验版)：五档 ABCDE——取消"挥手保底C"，偏差>90%直接判 D(0分不加分)。
-        // 漏挥由 checkMissedSlots/finishGameAndScore 补 X(=E,扣5分)。时间档已收紧到 30/60/90。
+        // 漏挥由 checkMissedSlots/finishGameAndScore 补 X，本次不得分。时间档已收紧到 30/60/90。
         // ★幅度分级保留(用户此前要的检测放宽+评分收紧)：轻动作能触发但幅度不够拿不到高档。
         //   峰值 < 3.0  → 最高只能 C
         //   3.0~4.5     → 最高只能 B
@@ -7380,6 +9399,10 @@ public final class MainActivity extends Activity {
         if (s.grade != null) return;
         if (s.gold && peak >= AMP_STD && bestDelta <= MotionController.GOLD_MS
                 && ("A".equals(ng) || "B".equals(ng))) ng = "Y";
+        applyHandGrade(coach,shakeMs,peak,best,s,ng);
+    }
+    private void applyHandGrade(int coach,long shakeMs,double peak,int best,ScoreSlot s,String ng){
+        long signed=shakeMs-s.centerMs;
         s.grade = ng;
         diagJudges++;
         final String g = ng;
@@ -7445,20 +9468,25 @@ public final class MainActivity extends Activity {
         });
     }
 
-    /** 把判定记录缓冲区写到 /sdcard/jdtv_judgelog.txt（覆盖写，按 src 分组便于分析）。后台线程不阻塞 UI。 */
-    private void flushJudgeLog() {
-        final String data;
-        synchronized (judgeLogBuf) { data = judgeLogBuf.toString(); }
-        if (data.isEmpty()) return;
-        ui.post(() -> {
-            java.io.File f = new java.io.File(android.os.Environment.getExternalStorageDirectory(), "jdtv_judgelog.txt");
-            try (java.io.FileWriter w = new java.io.FileWriter(f, false)) {
-                w.write(data);
-                w.flush();
-                Log.i(TAG, "JUDGELOG flushed " + data.split("\n").length + " rows to " + f.getAbsolutePath());
-            } catch (Exception e) {
-                Log.e(TAG, "JUDGELOG flush failed: " + e.getMessage());
-            }
+    private static final java.util.concurrent.ExecutorService judgeWriter=java.util.concurrent.Executors.newSingleThreadExecutor();
+    private final PoseLog poseLog=new PoseLog(judgeWriter);
+    private String judgeRoundId;
+    private void flushJudgeLog(boolean complete) {
+        if(complete)poseLog.stop();else poseLog.flush();
+        final String data,id;
+        synchronized(judgeLogBuf){
+            if(judgeRoundId==null)return;
+            id=judgeRoundId;
+            data="round="+id+" poseDropped="+poseLog.dropped()+" complete="+complete+" song="+(playingRef==null?"":playingRef.idxId)+"\n"+judgeLogBuf;
+        }
+        File external=getExternalFilesDir(null);
+        File base=external==null?getFilesDir():external;
+        judgeWriter.execute(()->{
+            try{
+                RoundLogs.save(base,id,data);
+                Log.i(TAG,"JUDGELOG flushed "+id+" complete="+complete);
+            }catch(Exception e){Log.e(TAG,"JUDGELOG archive failed",e);}
+
         });
     }
 
@@ -7516,7 +9544,7 @@ public final class MainActivity extends Activity {
                 total += MotionController.points(g);
                 if ("A".equals(g)) a++; else if ("B".equals(g)) b++; else if ("D".equals(g)) d++;
             }
-            tv.setText("角色 " + (c + 1) + "：总分 " + total + "  A" + a + " B" + b + " D" + d);
+            tv.setText(tr("角色 ") + (c + 1) + tr("：总分 ") + total + "  A" + a + " B" + b + " D" + d);
         }
     }
 
@@ -7586,13 +9614,13 @@ public final class MainActivity extends Activity {
             else if ("C".equals(g)) c++; else if ("D".equals(g)) d++;
         }
         comboScore = total;
-        testScoreView.setText("总分 " + total + "   A " + a + " / B " + b + " / C " + c + " / D " + d
+        testScoreView.setText(tr("总分 ") + total + "   A " + a + " / B " + b + " / C " + c + " / D " + d
                 + "\n最近判定：" + lastJudge);
     }
     private void motionTestRun(final MotionController.Pad pad) {
         atHome = true; inSettingsSub = true; inMotionSub = true;
         screen("体感设置 · 体感测试进行中");
-        status.setText("手柄：" + pad.name + "\n前导 2.5 秒后开始，共 " + TEST_SLOTS + " 个动作。看到判定线到达时晃动/挥动手柄。");
+        status.setText(tr("手柄：") + pad.name + tr("\n前导 2.5 秒后开始，共 ") + TEST_SLOTS + tr(" 个动作。看到判定线到达时晃动/挥动手柄。"));
 
         slotTimes = new long[TEST_SLOTS];
         slotGrades = new String[TEST_SLOTS];
@@ -7606,9 +9634,9 @@ public final class MainActivity extends Activity {
         Button stop = button("停止测试");
         stop.setOnClickListener(v -> finishMotionTest());
         root.addView(stop);
-        Button back = button("返回"); // ★12-11：设置体系统一有返回键——停止测试并回体感设置
+        Button back = settingBack(); // ★12-11：设置体系统一有返回键——停止测试并回体感设置
         back.setOnClickListener(v -> { motionTesting = false; motion.stopGyro();
-                ui.removeCallbacks(motionTestTick); motionSettings(); });
+                ui.removeCallbacks(motionTestTick); motionTestPicker(); });
         root.addView(back);
 
         boolean started = motion.startGyro(pad.id, (x, y, z) -> {
@@ -7623,7 +9651,7 @@ public final class MainActivity extends Activity {
             }
         });
         if (!started) {
-            status.setText("无法读取该手柄的陀螺仪（可能系统版本或手柄驱动不支持）。\n可继续用按键映射测试。");
+            status.setText(tr("无法读取该手柄的陀螺仪（可能系统版本或手柄驱动不支持）。\n可继续用按键映射测试。"));
         }
         motionTesting = true;
         testStartMs = System.currentTimeMillis();
@@ -7659,13 +9687,13 @@ public final class MainActivity extends Activity {
     private void motionTestResult(int total, String detail) {
         atHome = true; inSettingsSub = true; inMotionSub = true;
         screen("体感设置 · 测试结果");
-        status.setText("本次测试得分：" + total + "\n" + detail);
-        Button again = button("再测一次");
-        Button back = button("返回");
+        status.setText(tr("本次测试得分：") + total + "\n" + detail);
+        Button again = button("再测一次");again.setTag("footerAction");
+        Button back = settingBack();
         root.addView(again); root.addView(back);
         again.requestFocus();
         again.setOnClickListener(v -> motionTestPicker());
-        back.setOnClickListener(v -> motionSettings());
+        back.setOnClickListener(v -> motionTestPicker());
     }
 
     /** 测试时间轴绘制：目标点从右向左移动到判定线，判定瞬间变色并显示评级。 */
@@ -7716,36 +9744,149 @@ public final class MainActivity extends Activity {
     }
 
     /** 皮肤选择：skin/<主题名>/ 下放 skin.json（配色/资源名）、bg.gif、bgm.mp3，随皮肤自动加载。 */
-    private void themeSettings() {
-        atHome = true;
-        inSettingsSub = true;
-        inUiSubSub = true; // 遥控器返回键回到界面设置
-        screen("舞动TV · 皮肤");
-        String cur = SkinTheme.currentName(this);
-        status.setText("当前主题：" + theme.displayName + "　共 "
-                + (themeNames.isEmpty() ? 1 : themeNames.size()) + " 个主题。\n"
-                + "选中即切换配色、动画背景与背景音乐，自动返回歌曲列表。");
-        if (themeNames.isEmpty()) themeNames.add("default");
-        ScrollView sv = new ScrollView(this);
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        Button focusTarget = null;
-        for (final String n : themeNames) {
-            // 目录名是英文（white_blue_gray），界面只显示皮肤自己的中文名称。
-            Button b = button((n.equals(cur) ? "● " : "○ ") + themeDisplayName(n));
-            b.setOnClickListener(v -> {
-                SkinTheme.saveName(this, n);
-                recreate(); // 重新连接并加载新主题，回到歌曲列表
-            });
-            box.addView(b);
-            if (focusTarget == null || n.equals(cur)) focusTarget = b; // 当前主题优先，否则第一个
+    private static String viewText(View v,String key){
+        android.content.Context ctx=v.getContext();
+        return ctx instanceof MainActivity?((MainActivity)ctx).tr(key):key;
+    }
+    private String tr(String key){
+        if(key==null||theme==null||theme.strings==null)return key;
+        String translated=theme.strings.optString(key,"");
+        if(!translated.isEmpty()&&!translated.equals(key))return translated;
+        for(String prefix:new String[]{"舞动TV · ","设置 · ","● ","○ "}){
+            if(key.startsWith(prefix)){
+                String rest=key.substring(prefix.length());
+                String label=theme.strings.optString(rest,"");
+                if(!label.isEmpty()&&!label.equals(rest))return (prefix.startsWith("舞动")?"Dance TV · ":prefix.startsWith("设置")?tr("设置")+" · ":prefix)+label;
+            }
         }
-        Button back = button("返回");
-        box.addView(back);
-        back.setOnClickListener(v -> uiSettings());
-        sv.addView(box, new ScrollView.LayoutParams(-1, -2));
-        root.addView(sv, new LinearLayout.LayoutParams(-1, 0, 1));
-        focusNextFrame(focusTarget != null ? focusTarget : back); // 皮肤页进页手柄/体感即可操作
+        return key;
+    }
+    private String langName(){
+        return theme==null?"简体中文":theme.languageName;
+    }
+    private void loadDavTheme(WebDavSource.Config cfg){
+        String folder=SkinTheme.currentName(this);
+        if(folder==null||folder.isEmpty()||folder.contains("/")||folder.contains(".."))return;
+        try{
+            byte[] raw=cfg.readSmall("skin/"+android.net.Uri.encode(folder)+"/skin.json");
+            if(raw==null||raw.length>200000)return;
+            SkinTheme parsed=parseWithLanguage(folder,new java.io.ByteArrayInputStream(raw));
+            if(cfg==webdavCfg)theme=parsed;
+        }catch(Exception ignored){}
+    }
+    private static final String[] DEFAULTS={"default","default_zh_tw","default_en","default_ja","default_ko","default_es"};
+    private String selectedSkin(){
+        String base=SkinTheme.currentName(this);
+        return "default".equals(base)?getSharedPreferences(SkinTheme.PREF,0).getString("defaultVariant",base):base;
+    }
+    private JSONObject builtInSkin(String id){
+        if("default".equals(id))return null;
+        try(InputStream in=getResources().openRawResource(R.raw.default_languages)){
+            return new JSONObject(new String(readAll(in,3000000),StandardCharsets.UTF_8)).optJSONObject(id);
+        }catch(Exception invalid){return null;}
+    }
+    private SkinTheme parseWithLanguage(String folder,InputStream input){
+        if("default".equals(folder)){
+            JSONObject variant=builtInSkin(selectedSkin());
+            if(variant!=null)input=new java.io.ByteArrayInputStream(variant.toString().getBytes(StandardCharsets.UTF_8));
+        }
+        SkinTheme result=SkinTheme.parse(folder,input);
+        if(result!=null&&folder.startsWith("default_")){
+            JSONObject pack=builtInSkin(folder);
+            JSONObject dict=pack==null?null:pack.optJSONObject("strings");
+            if(dict!=null){
+                if(result.strings==null)result.strings=new JSONObject();
+                java.util.Iterator<String> it=dict.keys();
+                while(it.hasNext()){
+                    String k=it.next();
+                    if(!result.strings.has(k)||k.equals(result.strings.optString(k)))
+                        try{result.strings.put(k,dict.optString(k));}catch(Exception ignored){}
+                }
+            }
+        }
+        return result;
+    }
+    private void pickTheme(String id,boolean virtual){
+        if(changingSkin)return;
+        changingSkin=true;
+        themeWork.execute(()->{
+            boolean ok=getSharedPreferences(SkinTheme.PREF,0).edit()
+                .putString(SkinTheme.KEY_NAME,virtual?"default":id)
+                .putString("defaultVariant",virtual?id:"default").commit();
+            ui.post(()->{
+                if(isDestroyed()||isFinishing())return;
+                if(ok)recreate();
+                else{changingSkin=false;Toast.makeText(this,tr("无法保存皮肤，请重试"),Toast.LENGTH_SHORT).show();}
+            });
+        });
+    }
+    private boolean changingSkin;
+    private void fillSkinList(LinearLayout box){
+        final ArrayList<String> names=new ArrayList<>(themeNames);
+        final WebDavSource.Config cfg=webdavCfg;
+        final String cur=selectedSkin();
+        themeWork.execute(()->{
+            if(cfg!=null)try{
+                names.clear();
+                for(WebDavSource.Entry e:cfg.list(cfg.base+"/skin/")){
+                    if(e.dir&&!e.name.contains("/")&&!e.name.contains("..")&&!names.contains(e.name))names.add(e.name);
+                }
+            }catch(Exception ignored){}
+            final java.util.LinkedHashMap<String,String> captions=new java.util.LinkedHashMap<>();
+            final java.util.HashSet<String> virtual=new java.util.HashSet<>();
+            if(!names.contains("default"))names.add("default");
+            for(String key:DEFAULTS){
+                if(names.contains(key))captions.put(key,themeDisplayName(key));
+                else{
+                    JSONObject entry=builtInSkin(key);
+                    if(entry!=null){
+                        virtual.add(key);
+                        captions.put(key,entry.optString("name")+"   ·   "+SkinTheme.langLabel(entry));
+                    }
+                }
+            }
+            for(String id:names)if(!captions.containsKey(id))captions.put(id,themeDisplayName(id));
+            ui.post(()->{
+                if(!box.isAttachedToWindow()||isFinishing()||cfg!=webdavCfg)return;
+                box.removeAllViews();Button chosen=null;
+                for(String n:captions.keySet()){
+                    Button b=button((n.equals(cur)?"●  ":"○  ")+captions.get(n));
+                    b.setOnClickListener(v->pickTheme(n,virtual.contains(n)));
+                    box.addView(b);styleOption(b);
+                    if(chosen==null||n.equals(cur))chosen=b;
+                }
+                Button back=settingBack();box.addView(back);styleOption(back);
+                back.setOnClickListener(v->uiSettings());focusNextFrame(chosen!=null?chosen:back);
+            });
+        });
+    }
+
+    private String formatStats(long[] s){
+        if(theme.strings==null||!theme.strings.has("todayFmt"))
+            return homeStatLine("今日",s[0],s[1],s[2])+"\n"+homeYesterdayLine(s[4],s[5])+"\n"
+                   +"本周燃脂"+s[8]+"千卡，本月燃脂"+s[11]+"千卡，累计燃脂"+s[14]+"千卡。";
+        String eq=kcalEquivalentText(s[2]);
+        return formatLine(tr("todayFmt"),s[0],timeCode(s[1]),s[2],eq.isEmpty()?"":" · "+eq)+"\n"
+              +formatLine(tr("yesterdayFmt"),timeCode(s[4]),s[5])+"\n"
+              +formatLine(tr("totalsFmt"),s[8],s[11],s[14]);
+    }
+    private String formatLine(String fmt,Object... values){
+        for(int i=0;i<values.length;i++)fmt=fmt.replace("{"+i+"}",String.valueOf(values[i]));
+        return fmt;
+    }
+    private String timeCode(long ms){return String.format(Locale.ROOT,"%d:%02d",ms/60000,(ms/1000)%60);}
+
+    private void themeSettings(){
+        atHome=true;inSettingsSub=true;inUiSubSub=true;
+        screen("舞动TV · 皮肤与语言");
+        status.setText(langName()+"    ·    "+tr("选择皮肤即可同时切换语言。"));
+        if(themeNames.isEmpty())themeNames.add("default");
+        ScrollView sv=new ScrollView(this);
+        LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);
+        box.addView(text("…",18));
+        sv.addView(box,new ScrollView.LayoutParams(-1,-2));
+        root.addView(sv,new LinearLayout.LayoutParams(-1,0,1));
+        box.post(()->fillSkinList(box));
     }
 
     /** 界面设置入口：提示大小 + 歌词/彩线颜色。 */
@@ -7754,18 +9895,16 @@ public final class MainActivity extends Activity {
         inSettingsSub = true;
         inUiSubSub = false;
         screen("舞动TV · 界面设置");
-        status.setText("调整提示人物大小、歌词/判定线颜色，以及选择皮肤（配色/动画背景/背景音乐）。改完重新进入歌曲生效。");
+        status.setText(tr("调整动作提示、歌词颜色或皮肤。语言随皮肤切换。"));
         Button size = button("提示大小");
         Button color = button("歌词与提示颜色");
-        Button skin = button("皮肤");
-        Button importZip = button("导入 ZIP 皮肤");
-        Button back = button("返回");
-        root.addView(size); root.addView(color); root.addView(skin); root.addView(importZip); root.addView(back);
+        Button skin = button(tr("皮肤与语言")+"    ·    "+langName());
+        Button back = settingBack();
+        root.addView(size); root.addView(color); root.addView(skin); root.addView(back);
         focusNextFrame(size);
         size.setOnClickListener(v -> figureSizeSettings());
         color.setOnClickListener(v -> colorSettings());
         skin.setOnClickListener(v -> themeSettings());
-        importZip.setOnClickListener(v -> pickSkinZip());
         back.setOnClickListener(v -> settingsMenu());
     }
 
@@ -7776,7 +9915,7 @@ public final class MainActivity extends Activity {
         inUiSubSub = true;
         int cur = figureScale();
         screen("舞动TV · 提示大小");
-        status.setText("选择提示人物大小，默认「中 1.25」。改完重新进入歌曲生效。");
+        status.setText(tr("选择提示人物大小，默认「中 1.25」。改完重新进入歌曲生效。"));
         final Button[] bs = new Button[FIGURE_SCALES.length];
         for (int k = 0; k < FIGURE_SCALES.length; k++) {
             final int v = FIGURE_SCALES[k];
@@ -7784,7 +9923,7 @@ public final class MainActivity extends Activity {
             bs[k].setOnClickListener(x -> { saveFigureScale(v); figureSizeSettings(); });
             root.addView(bs[k]);
         }
-        Button back = button("返回");
+        Button back = settingBack();
         root.addView(back);
         back.setOnClickListener(x -> uiSettings());
         int sel = 0;
@@ -7800,7 +9939,7 @@ public final class MainActivity extends Activity {
         int mode = colorMode();
         int fixed = fixedColor();
         screen("舞动TV · 歌词与提示颜色");
-        status.setText("此颜色用于歌词高亮和彩色判定线。随机=每首歌换色；固定=始终用选中颜色。改完重新进入歌曲生效。");
+        status.setText(tr("此颜色用于歌词高亮和彩色判定线。随机=每首歌换色；固定=始终用选中颜色。改完重新进入歌曲生效。"));
         final Button rnd = button((mode == 0 ? "● " : "○ ") + "随机（每首歌不同）");
         rnd.setOnClickListener(x -> { saveColorMode(0); colorSettings(); });
         root.addView(rnd);
@@ -7811,7 +9950,7 @@ public final class MainActivity extends Activity {
             b.setOnClickListener(x -> { saveColorMode(1); saveFixedColor(c); colorSettings(); });
             root.addView(b);
         }
-        Button back = button("返回");
+        Button back = settingBack();
         root.addView(back);
         back.setOnClickListener(x -> uiSettings());
         focusNextFrame(rnd);
@@ -7857,9 +9996,9 @@ public final class MainActivity extends Activity {
         int vmode = decodeMode();
         int amode = audioMode();
         screen("舞动TV · 解码设置");
-        status.setText("视频：Media3 硬解优先，失败自动回退软解。\n音频：有画面没声音时选「ExoPlayer 兼容模式」。\n改完重新进入歌曲生效。");
+        status.setText(tr("音画异常时可切换解码方式，重新进入歌曲后生效。"));
         status.setVisibility(View.VISIBLE);
-        TextView vh = text("视频解码", 17); vh.setTextColor(theme.cAccent); root.addView(vh);
+        TextView vh = text("视频解码", 17); vh.setTextColor(theme.cText);vh.setTypeface(null,android.graphics.Typeface.BOLD);vh.setPadding(dp(4),0,0,dp(5)); root.addView(vh);
         final String[] vn = {"自动（硬解优先，推荐）", "硬件解码优先", "软件解码优先"};
         final Button[] vbs = new Button[vn.length];
         for (int k = 0; k < vn.length; k++) {
@@ -7868,7 +10007,7 @@ public final class MainActivity extends Activity {
             root.addView(vbs[k]);
             vbs[k].setOnClickListener(v -> { saveDecodeMode(m); decoderSettings(); });
         }
-        TextView ah = text("音频解码", 17); ah.setTextColor(theme.cAccent); root.addView(ah);
+        TextView ah = text("音频解码", 17); ah.setTextColor(theme.cText);ah.setTypeface(null,android.graphics.Typeface.BOLD);ah.setPadding(dp(4),dp(8),0,dp(5)); root.addView(ah);
         final String[] an = {"自动（推荐）", "系统播放器", "ExoPlayer 兼容模式"};
         final Button[] abs = new Button[an.length];
         for (int k = 0; k < an.length; k++) {
@@ -7877,7 +10016,7 @@ public final class MainActivity extends Activity {
             root.addView(abs[k]);
             abs[k].setOnClickListener(v -> { saveAudioMode(m); decoderSettings(); });
         }
-        Button back = button("返回");
+        Button back = settingBack();
         root.addView(back);
         back.setOnClickListener(v -> settingsMenu());
         focusNextFrame(vbs[vmode]);
@@ -7905,7 +10044,7 @@ public final class MainActivity extends Activity {
         inSettingsSub = true;
         int mode = audioMode();
         screen("舞动TV · 音频设置");
-        status.setText("有画面没声音时选「ExoPlayer 兼容模式」。改完重新进入歌曲生效。\n"
+        status.setText(tr("有画面没声音时选「ExoPlayer 兼容模式」。改完重新进入歌曲生效。\n")
                 + "自动：峰米/Formovie 等设备自动用 ExoPlayer，其他设备用系统播放器。");
         status.setVisibility(View.VISIBLE);
         final String[] names = {"自动（推荐）", "系统播放器", "ExoPlayer 兼容模式"};
@@ -7919,7 +10058,7 @@ public final class MainActivity extends Activity {
                 audioSettings(); // 刷新选中标记
             });
         }
-        Button back = button("返回");
+        Button back = settingBack();
         root.addView(back);
         back.requestFocus();
         back.setOnClickListener(v -> settingsMenu());
@@ -7936,20 +10075,27 @@ public final class MainActivity extends Activity {
 
     /** 游戏文件设置：三个来源入口，进入后再点“确认使用此选项”生效。 */
     private void settings(boolean first) {
+        if (castPresentation != null) castSettingsOpen = true;
         stopPlayback();
         atHome = true;
         inSettingsSub = !first; // 从设置菜单进入的是子页；首次设置不是
         screen("舞动TV · 文件设置");
-        status.setText("选择游戏文件来源；进入后逐级定位曲库目录，按“确认使用此选项”生效。\n"
+        status.setText(tr("选择游戏文件来源；进入后逐级定位曲库目录，按“确认使用此选项”生效。\n")
                 + currentSourceLine());
         Button lan = button("局域网共享 SMB");
         Button webdavBtn = button("网络云盘 WebDAV");
         Button local = button("本地文件夹");
         Button mobile = button("移动存储");
         Button remoteMgr = button("远程歌曲管理");
-        Button back = button("返回");
-        root.addView(lan); root.addView(webdavBtn); root.addView(local); root.addView(mobile); root.addView(remoteMgr); root.addView(back);
-        lan.requestFocus();
+        Button refreshSongs = button("刷新歌曲列表");
+        refreshSongs.setEnabled(!first && activeLibraryScan != null);
+        refreshSongs.setOnClickListener(v -> {
+            LibraryScan source = activeLibraryScan;
+            if (source != null) source.start(true, status);
+        });
+        Button back = settingBack();
+        root.addView(lan); root.addView(webdavBtn); root.addView(local); root.addView(mobile); root.addView(remoteMgr); root.addView(refreshSongs); root.addView(back);
+        focusNextFrame(lan);
         back.setOnClickListener(v -> settingsMenu());
         remoteMgr.setOnClickListener(v -> songAdminScreen());
         lan.setOnClickListener(v -> gameFileLan());
@@ -7965,34 +10111,45 @@ public final class MainActivity extends Activity {
         screen("游戏文件设置 · 网络云盘 WebDAV");
         String[] c = null;
         try { c = loadWebDav(); } catch (Exception ignored) {}
-        status.setText("填写 WebDAV 服务地址与账号密码（地址以 http:// 或 https:// 开头）。\n"
-                + "支持 NAS、网盘挂载工具及提供 WebDAV 的云盘，填好后可点「测试连接」。\n"
-                + "连接后会列出该目录及子目录里所有 .jdtv/.ipk 歌曲包。\n"
-                + "提醒：网盘歌曲需联网逐首读取，首次加载和游戏中可能卡顿；建议优先使用同一局域网内的 WebDAV 服务（如家里 NAS/电脑），体验更流畅。");
+        status.setText(tr("输入云盘地址和账号。仅百度网盘直链需要选择百度专用 UA，其他服务保持默认。"));
         final EditText path = field("http://服务器:端口/dav/", c != null ? c[0] : "http://", false);
         final EditText user = field("用户名", c != null ? c[1] : "", false);
         final EditText pass = field("密码", c != null ? c[2] : "", true);
         Button test = button("测试连接");
         Button save = button("确认使用此选项");
-        Button back = button("返回");
-        root.addView(test); root.addView(path); root.addView(user); root.addView(pass);
-        root.addView(save); root.addView(back);
+        Button back = settingBack();
+        root.addView(path);root.addView(user);root.addView(pass);
+        final boolean[] baidu={"pan.baidu.com".equals(getSharedPreferences("dav_client",0).getString("agent",""))};
+        TextView uaTitle=text("CDN User-Agent",15);root.addView(uaTitle);
+        LinearLayout choices=new LinearLayout(this);choices.setBaselineAligned(false);
+        Button normal=button(""),pan=button("");
+        choices.addView(normal,new LinearLayout.LayoutParams(0,-2,1f){{rightMargin=dp(10);}});
+        choices.addView(pan,new LinearLayout.LayoutParams(0,-2,1f));
+        root.addView(choices);styleOption(normal);styleOption(pan);
+        Runnable paintAgent=()->{
+            normal.setText((!baidu[0]?"●  ":"○  ")+tr("默认（留空）"));
+            pan.setText((baidu[0]?"●  ":"○  ")+tr("百度专用")+"   pan.baidu.com");
+        };
+        normal.setOnClickListener(v->{baidu[0]=false;paintAgent.run();});
+        pan.setOnClickListener(v->{baidu[0]=true;paintAgent.run();});
+        paintAgent.run();test.setTag("footerAction");root.addView(test);
+        save.setTag("footerAction");root.addView(save); root.addView(back);
         back.setOnClickListener(v -> settings(false));
-        test.requestFocus();
+        focusNextFrame(c!=null?save:test);
         test.setOnClickListener(v -> {
             final String url = path.getText().toString().trim();
             if (!url.startsWith("http://") && !url.startsWith("https://")) {
-                status.setText("地址必须以 http:// 或 https:// 开头"); return;
+                status.setText(tr("地址必须以 http:// 或 https:// 开头")); return;
             }
-            status.setText("正在测试连接…");
+            status.setText(tr("正在测试连接…"));
             final String u = user.getText().toString(), p = pass.getText().toString();
             work.execute(() -> {
                 try {
-                    WebDavSource.Config cfg = new WebDavSource.Config(url, u, p, getCacheDir());
+                    WebDavSource.Config cfg = davConfig(url, u, p, getCacheDir());
                     cfg.test();
-                    ui.post(() -> status.setText("连接成功：可点「确认使用此选项」保存并扫描曲库"));
+                    ui.post(() -> status.setText(tr("连接成功：可点「确认使用此选项」保存并扫描曲库")));
                 } catch (Exception e) {
-                    ui.post(() -> status.setText("连接失败：" + e.getMessage()));
+                    ui.post(() -> status.setText(tr("连接失败：") + e.getMessage()));
                 }
             });
         });
@@ -8000,19 +10157,19 @@ public final class MainActivity extends Activity {
             String url = path.getText().toString().trim();
             if (!url.endsWith("/")) url += "/";
             if (!url.startsWith("http://") && !url.startsWith("https://")) {
-                status.setText("地址必须以 http:// 或 https:// 开头"); return;
+                status.setText(tr("地址必须以 http:// 或 https:// 开头")); return;
             }
+            final String ua=baidu[0]?"pan.baidu.com":"";
             final String target = url, u = user.getText().toString(), p = pass.getText().toString();
-            status.setText("正在保存并连接…");
+            status.setText(tr("正在保存并连接…"));
             work.execute(() -> {
                 try {
-                    WebDavSource.Config cfg = new WebDavSource.Config(target, u, p, getCacheDir());
+                    WebDavSource.Config cfg = davConfig(target, u, p, getCacheDir());
                     cfg.test();
                     saveWebDav(target, u, p);
-                    clearLocalSource();
-                    try { ShareConfig.save(MainActivity.this, "", "", ""); } catch (Exception ignored) {}
+                    getSharedPreferences("dav_client",0).edit().putString("agent",ua).apply();
                 } catch (Exception e) {
-                    ui.post(() -> status.setText("连接失败：" + e.getMessage())); return;
+                    ui.post(() -> status.setText(tr("连接失败：") + e.getMessage())); return;
                 }
                 ui.post(() -> { cachedCreds = new String[]{target, u, p}; connectWebDav(target, u, p, false); });
             });
@@ -8021,86 +10178,36 @@ public final class MainActivity extends Activity {
 
     /** 连接 WebDAV 曲库：递归列目录 → 逐个打开 IPK 读歌名/舞谱 → 显示列表（等价无索引的本地扫描路径）。 */
     private void connectWebDav(String url, String user, String pass, boolean auto) {
+        activeLibraryScan = null;
+        indexRootSmb=null;currentTreeUri=null;
         localRoot = null;
         bgmFile = null; bgmSmb = null; bgmUri = null;
         atHome = false;
         loadingScreen();
-        final WebDavSource.Config cfg = new WebDavSource.Config(url, user, pass, getCacheDir());
+        final WebDavSource.Config cfg = davConfig(url, user, pass, getCacheDir());
         webdavCfg = cfg;
         work.execute(() -> {
             try {
+                loadDavTheme(cfg);
+                applyLaunchCover(null,null);
+                loadThemeGifAsync(null,null);
+                ui.post(()->{if(cfg==webdavCfg&&!isDestroyed())preloadJudgeImages();});
                 // ★02:00 修复 WebDAV 模式首页/列表背景音乐无声：WebDAV 没有 bgmFile/bgmSmb/bgmUri，
                 // ensureBgm() 三源全空直接 return。这里把曲库根目录的 bgm.mp3 拉到缓存落地成 File，
                 // 复用现有本地文件 BGM 播放链路（不影响游戏歌曲音频，那条本就有 WebDAV 分支）。
-                loadWebDavBgm(cfg);
-                // ★02:10 修复 WebDAV 模式版本名不显示：补读曲库版本表 + 拉网络版本表（原来 WebDAV 路径两条都没调）
+                scheduleStartupHome();
+                byte[] indexData = null;
+                JSONObject idx = null;
+                try {
+                    indexData = cfg.readSmall("list/song_index.json");
+                    if (indexData != null) idx = new JSONObject(new String(indexData, StandardCharsets.UTF_8));
+                } catch (Exception e) {
+                    Log.i(TAG, "WebDAV index unavailable: " + e.getMessage());
+                }
                 loadVersionNamesWebDav(cfg);
                 loadVersionsFromNet();
-                // ★01:34 秒开路径：优先读曲库自带 list/song_index.json，元数据/封面齐全，无需逐包联网打开 IPK
-                ArrayList<SongRef> idxRefs = refsFromIndexWebDav(cfg);
-                if (idxRefs != null && !idxRefs.isEmpty()) {
-                    final ArrayList<SongRef> frefs = idxRefs;
-                    afterLaunch(() -> showSongs(frefs, "网络云盘 WebDAV", true));
-                    return;
-                }
-                // 回退：无索引时逐包扫描（慢），拿到 {url, name, size}
-                final ArrayList<String[]> found = new ArrayList<>(); // {url, name, size}
-                ArrayList<String> errors = new ArrayList<>();
-                collectWebDav(cfg, cfg.base + "/", found, 0, new java.util.HashSet<>(), errors);
-                if (found.isEmpty() && !errors.isEmpty()) throw new IOException(errors.get(0));
-                if (found.isEmpty()) {
-                    ui.post(() -> error("WebDAV 目录里没找到 .jdtv/.ipk 歌曲包",
-                            new IOException("请确认地址指向曲库根目录，且文件可从该 WebDAV 账号读取")));
-                    return;
-                }
-                // 2) 读本地文本索引缓存（按地址隔离）
-                org.json.JSONObject cache = readWebDavCache(cfg.base);
-                org.json.JSONObject fresh = new org.json.JSONObject();
-                ArrayList<SongRef> refs = new ArrayList<>();
-                int reused = 0, probed = 0;
-                for (String[] f : found) {
-                    String curl = f[0], n = f[1];
-                    long size = 0;
-                    try { size = Long.parseLong(f[2]); } catch (Exception ignored) {}
-                    boolean jdtv = n.toLowerCase(Locale.ROOT).endsWith(".jdtv");
-                    ArrayList<String> dirs = new ArrayList<>();
-                    // 命中缓存且大小未变 → 直接用，不联网打开包
-                    org.json.JSONObject hit = cache.optJSONObject(curl);
-                    if (hit != null && hit.optLong("size", -1) == size) {
-                        org.json.JSONArray ja = hit.optJSONArray("dirs");
-                        if (ja != null) for (int i = 0; i < ja.length(); i++) dirs.add(ja.optString(i));
-                        reused++;
-                    } else {
-                        SongRef probeRef = SongRef.webdav(n, curl, null, jdtv);
-                        try (Ipk probe = open(probeRef)) { dirs.addAll(probe.songDirs()); }
-                        catch (Exception failed) { errors.add(n + " " + failed.getMessage()); continue; }
-                        probed++;
-                    }
-                    if (dirs.isEmpty()) dirs.add("");
-                    // 写回新缓存（只存文本，封面不落地）
-                    org.json.JSONObject e = new org.json.JSONObject();
-                    e.put("size", size);
-                    org.json.JSONArray ja = new org.json.JSONArray();
-                    for (String d : dirs) ja.put(d);
-                    e.put("dirs", ja);
-                    try { fresh.put(curl, e); } catch (Exception ignored) {}
-                    for (String d : dirs) {
-                        String label = dirs.size() == 1 ? n : n + " · " + shortMap(d);
-                        refs.add(SongRef.webdav(label, curl, d.isEmpty() ? null : d, jdtv));
-                    }
-                }
-                // 3) 写回缓存（删掉远端已不存在/已改名的旧条目，天然实现差异移除）
-                if (refs.isEmpty() && !errors.isEmpty()) throw new IOException(errors.get(0));
-                if (errors.isEmpty()) writeWebDavCache(cfg.base, fresh);
-                Collections.sort(refs, (a, b) -> String.CASE_INSENSITIVE_ORDER.compare(a.name, b.name));
-                final ArrayList<SongRef> frefs = refs;
-                final int freused = reused, fprobed = probed;
-                afterLaunch(() -> {
-                    showSongs(frefs, "网络云盘 WebDAV", true);
-                    Toast.makeText(MainActivity.this,
-                            (errors.isEmpty() ? "" : "扫描不完整，" + errors.size() + " 项失败，可重新扫描。首项 " + errors.get(0) + "\n") + "WebDAV 已载入 " + frefs.size() + " 首（缓存 " + freused + " · 新读 " + fprobed + "）",
-                            Toast.LENGTH_SHORT).show();
-                });
+                openLibrary(new LibraryScan(null, null, null, cfg, "网络云盘 WebDAV"), idx, () -> {});
+                loadWebDavBgm(cfg, indexData);
             } catch (Exception e) {
                 error("读取 WebDAV 曲库失败", e);
             }
@@ -8109,7 +10216,12 @@ public final class MainActivity extends Activity {
 
     /** ★02:00 WebDAV 背景音乐落地：把曲库根目录 bgm.mp3 拉到本地缓存文件，设为 bgmFile，
      *  让 ensureBgm() 走既有 FileMediaSource 链路播放。候选顺序：主题目录 → skin/bgm.mp3 → 索引 bgm 字段。 */
-    private void loadWebDavBgm(WebDavSource.Config cfg) {
+    private WebDavSource.Config davConfig(String url,String user,String pass,File cache){
+        WebDavSource.Config cfg=new WebDavSource.Config(url,user,pass,cache);
+        cfg.baiduAgent=getSharedPreferences("dav_client",0).getString("agent","");
+        return cfg;
+    }
+    private void loadWebDavBgm(WebDavSource.Config cfg,byte[] ib) {
         ArrayList<String> cands = new ArrayList<>();
         try {
             String themeName = SkinTheme.currentName(this);
@@ -8119,7 +10231,7 @@ public final class MainActivity extends Activity {
         } catch (Exception ignored) {}
         cands.add("skin/bgm.mp3");
         try {
-            byte[] ib = cfg.readSmall("list/song_index.json");
+
             if (ib != null && ib.length > 0) {
                 JSONObject idx = new JSONObject(new String(ib, StandardCharsets.UTF_8));
                 String bgmRel = idx.optString("bgm", "");
@@ -8156,49 +10268,7 @@ public final class MainActivity extends Activity {
     }
 
     /** 递归收集 WebDAV 目录下所有歌曲包：{url, name, size}。 */
-    private void collectWebDav(WebDavSource.Config cfg, String dir, ArrayList<String[]> out, int depth,
-                               java.util.Set<String> seen, ArrayList<String> errors) throws Exception {
-        if (!seen.add(dir)) return;
-        if (depth > 8) { errors.add("目录超过 8 层"); return; }
-        java.util.List<WebDavSource.Entry> list;
-        try { list = cfg.list(dir); }
-        catch (Exception failure) {
-            if (depth == 0) throw failure;
-            errors.add(new java.net.URL(dir).getPath() + " " + failure.getMessage());
-            return;
-        }
-        for (WebDavSource.Entry e : list) {
-            if (e.dir) collectWebDav(cfg, e.url, out, depth + 1, seen, errors);
-            else if (isPackage(e.name) && seen.add(e.url))
-                out.add(new String[]{e.url, e.name, String.valueOf(e.size)});
-        }
-    }
 
-    /** WebDAV 文本索引缓存目录（按地址 hash 隔离，仅存歌名/URL/曲目，绝不存封面）。 */
-    private java.io.File webDavCacheFile(String base) {
-        int h = base == null ? 0 : base.hashCode();
-        java.io.File dir = new java.io.File(getCacheDir(), "webdav_index");
-        if (!dir.exists()) dir.mkdirs();
-        return new java.io.File(dir, "idx_" + Integer.toHexString(h) + ".json");
-    }
-    private org.json.JSONObject readWebDavCache(String base) {
-        try {
-            java.io.File f = webDavCacheFile(base);
-            if (!f.exists()) return new org.json.JSONObject();
-            byte[] b = readAll(new java.io.FileInputStream(f), 40_000_000);
-            return new org.json.JSONObject(new String(b, StandardCharsets.UTF_8));
-        } catch (Exception e) { return new org.json.JSONObject(); }
-    }
-    private void writeWebDavCache(String base, org.json.JSONObject obj) {
-        try {
-            java.io.File f = webDavCacheFile(base);
-            java.io.File tmp = new java.io.File(f.getParentFile(), f.getName() + ".tmp");
-            java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp);
-            fos.write(obj.toString().getBytes(StandardCharsets.UTF_8)); fos.flush(); fos.close();
-            if (f.exists()) f.delete();
-            tmp.renameTo(f);
-        } catch (Exception ignored) {}
-    }
     /** 清除所有 WebDAV 文本缓存（清除功能调用）。 */
     private void clearWebDavCache() {
         java.io.File dir = new java.io.File(getCacheDir(), "webdav_index");
@@ -8211,9 +10281,9 @@ public final class MainActivity extends Activity {
     private void gameFileLan() {
         inSettingsSub = true;
         screen("游戏文件设置 · 局域网共享 SMB");
-        status.setText("填写 SMB 共享地址与账号密码（地址以 smb:// 开头）。\n"
+        status.setText(tr("填写 SMB 共享地址与账号密码（地址以 smb:// 开头）。\n")
                 + "可点「扫描局域网共享」自动查找服务器，也可手动填写地址。\n"
-                + "连接后会列出该目录及子目录里所有 .jdtv/.ipk 歌曲包。");
+                + "连接后会列出该目录及子目录里所有 .ipk/.dtv/.jdtv 歌曲包。");
         // 只读持久化的 SMB 凭据，且必须是 smb:// 地址；本地 file:// 源不会串到这里
         String[] c = null;
         try { c = ShareConfig.load(this); } catch (Exception ignored) {}
@@ -8222,13 +10292,13 @@ public final class MainActivity extends Activity {
         final EditText user = field("用户名", smbOk ? c[1] : "", false);
         final EditText pass = field("密码", smbOk ? c[2] : "", true);
         Button scan = button("扫描局域网共享");
-        root.addView(scan);
+        scan.setTag("footerAction");root.addView(scan);
         root.addView(path); root.addView(user); root.addView(pass);
         Button save = button("确认使用此选项");
-        Button back = button("返回");
-        root.addView(save); root.addView(back);
+        Button back = settingBack();
+        save.setTag("footerAction");root.addView(save); root.addView(back);
         back.setOnClickListener(v -> settings(false));
-        scan.requestFocus();
+        focusNextFrame(smbOk?save:scan);
         scan.setOnClickListener(v -> discover(user.getText().toString().trim(),
                 pass.getText().toString(), false));
         save.setOnClickListener(v -> {
@@ -8236,11 +10306,11 @@ public final class MainActivity extends Activity {
             if (!url.endsWith("/")) url += "/";
             if (!url.startsWith("smb://")) { status.setText("地址必须以 smb:// 开头"); return; }
             final String target = url, u = user.getText().toString(), p = pass.getText().toString();
-            status.setText("正在保存并连接…");
+            status.setText(tr("正在保存并连接…"));
             work.execute(() -> {
                 try {
                     ShareConfig.save(MainActivity.this, target, u, p);
-                    clearLocalSource();   // 改用 NAS 后清掉本地源，避免下次又自动连回 U 盘
+                    selectSmb();   // 切换到 NAS，保留其他来源
                 } catch (Exception e) { error("保存凭据失败", e); return; }
                 ui.post(() -> { cachedCreds = new String[]{target, u, p}; connect(target, u, p, false); });
             });
@@ -8250,7 +10320,7 @@ public final class MainActivity extends Activity {
     /** 移动存储：只列 USB / SD 卡，逐级浏览后确认使用。 */
     private void browseMobileRoots() {
         screen("游戏文件设置 · 移动存储");
-        status.setText("以下是检测到的 USB / SD 卡；进入后逐级翻文件夹，找到曲库目录再确认使用。");
+        status.setText(tr("以下是检测到的 USB / SD 卡；进入后逐级翻文件夹，找到曲库目录再确认使用。"));
         final ArrayList<File> roots = new ArrayList<>();
         for (File f : localRoots()) {
             String p = f.getAbsolutePath().toLowerCase(Locale.ROOT);
@@ -8271,7 +10341,7 @@ public final class MainActivity extends Activity {
                 return row;
             }
         };
-        Button back = button("返回");
+        Button back = settingBack();
         root.addView(back);
         back.setOnClickListener(v -> settings(false));
         ListView list = new ListView(this);
@@ -8279,16 +10349,37 @@ public final class MainActivity extends Activity {
         list.setSelector(new ColorDrawable(Color.TRANSPARENT));
         list.setFocusable(true);
         list.setItemsCanFocus(false);
-        list.setOnItemClickListener((p, view, position, id) -> browseLocalDir(roots.get(position)));
+        list.setOnItemClickListener((p, view, position, id) -> browseLocalDir(roots.get(position),this::browseMobileRoots));
         root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
-        if (roots.isEmpty()) status.setText("没检测到 USB / SD 卡。请确认移动存储已插好，或改用“本地文件夹 / 局域网共享”。");
+        if (roots.isEmpty()) status.setText(tr("没检测到 USB / SD 卡。请确认移动存储已插好，或改用“本地文件夹 / 局域网共享”。"));
         else list.requestFocus();
     }
 
     /** 列出本机所有可用存储设备（内部存储 / USB / SD 卡），点进去再逐级浏览文件夹。 */
+    private View folderCard(String title,String detail){
+        LinearLayout row=new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);row.setBaselineAligned(false);
+        row.setPadding(dp(18),dp(10),dp(18),dp(10));
+        android.graphics.drawable.StateListDrawable bg=new android.graphics.drawable.StateListDrawable();
+        bg.addState(new int[]{android.R.attr.state_pressed},menuSurface(theme.cPressed,theme.cText));
+        bg.addState(new int[]{android.R.attr.state_selected},menuSurface(theme.cFocus,withAlpha(theme.cText,170)));
+        bg.addState(new int[0],menuSurface(withAlpha(theme.cPanel,232),withAlpha(theme.cText,36)));
+        row.setBackground(bg);
+        row.addView(menuSymbol("文件设置"),new LinearLayout.LayoutParams(dp(23),dp(23)));
+        TextView name=text(title,17);name.setSingleLine(true);name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        name.setPadding(dp(16),0,dp(12),0);
+        row.addView(name,new LinearLayout.LayoutParams(0,-2,1));
+        if(detail!=null){
+            TextView path=text(detail,14);path.setTextColor(theme.cText);path.setSingleLine(true);
+            path.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);path.setGravity(Gravity.RIGHT);
+            path.setPadding(0,0,dp(16),0);row.addView(path,new LinearLayout.LayoutParams(0,-2,1));
+        }
+        row.addView(menuSymbol("arrow"),new LinearLayout.LayoutParams(dp(16),dp(16)));
+        return row;
+    }
     private void browseLocalRoots() {
         screen("本地文件夹 · 选择存储设备");
-        status.setText("先选曲库所在的存储设备（U 盘显示为“USB 存储”，并标注容量）；进去后可像局域网一样逐级翻文件夹。");
+        status.setText(tr("先选曲库所在的存储设备（U 盘显示为“USB 存储”，并标注容量）；进去后可像局域网一样逐级翻文件夹。"));
         final ArrayList<File> roots = localRoots();
         final BaseAdapter adapter = new BaseAdapter() {
             public int getCount() { return roots.size(); }
@@ -8296,12 +10387,7 @@ public final class MainActivity extends Activity {
             public long getItemId(int p) { return p; }
             public View getView(int p, View cv, ViewGroup par) {
                 File f = roots.get(p);
-                LinearLayout row = new LinearLayout(MainActivity.this);
-                row.setOrientation(LinearLayout.VERTICAL);
-                row.setPadding(dp(14), dp(10), dp(14), dp(10));
-                row.setBackground(rowSelector());
-                row.addView(text(storageLabel(f), 19));
-                row.addView(text(f.getAbsolutePath(), 13));
+                View row=folderCard(storageLabel(f),f.getAbsolutePath());
                 return row;
             }
         };
@@ -8310,21 +10396,22 @@ public final class MainActivity extends Activity {
         final File usb = usbFound;
         if (usb != null) {
             Button usbBtn = button("检测到 USB 存储 → 直接进入");
-            root.addView(usbBtn);
-            usbBtn.setOnClickListener(v -> browseLocalDir(usb));
-            status.setText("检测到 USB 存储，按上方按钮可直接进入；曲库若在内部存储，请在下面选“内部存储”。");
+            root.addView(usbBtn);styleOption(usbBtn);
+            usbBtn.setOnClickListener(v -> browseLocalDir(usb,this::browseLocalRoots));
+            status.setText(tr("检测到 USB 存储，按上方按钮可直接进入；曲库若在内部存储，请在下面选“内部存储”。"));
         }
-        Button backSettings = button("返回");
-        root.addView(backSettings);
+        Button backSettings = settingBack();
+
         backSettings.setOnClickListener(v -> settings(false));
         ListView list = new ListView(this);
-        list.setAdapter(adapter);
+        list.setAdapter(adapter);list.setDivider(new ColorDrawable(Color.TRANSPARENT));list.setDividerHeight(dp(7));
         list.setSelector(new ColorDrawable(Color.TRANSPARENT));
         list.setFocusable(true);
         list.setItemsCanFocus(false);
-        list.setOnItemClickListener((p, view, position, id) -> browseLocalDir(roots.get(position)));
+        list.setOnItemClickListener((p, view, position, id) -> browseLocalDir(roots.get(position),this::browseLocalRoots));
         root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
-        if (roots.isEmpty()) status.setText("没检测到可读的本地存储。请确认 U 盘插好，或改用局域网 NAS。");
+        root.addView(backSettings);
+        if (roots.isEmpty()) status.setText(tr("没检测到可读的本地存储。请确认 U 盘插好，或改用局域网 NAS。"));
         else list.requestFocus();
     }
 
@@ -8419,87 +10506,62 @@ public final class MainActivity extends Activity {
      * 应用内目录浏览器：用 File API 逐级浏览本地目录，选中曲库根目录。
      * 完全不依赖系统文件选择器 / DocumentsUI，任何品牌电视都能用。
      */
-    private void browseLocalDir(final File dir) {
+    private void browseLocalDir(final File dir){browseLocalDir(dir,()->settings(false));}
+    private void browseLocalDir(final File dir,final Runnable previous) {
         screen("游戏文件设置 · 选择曲库目录");
         File effectiveRoot = guessLibraryRoot(dir);
-        String hint = "当前：" + dir.getAbsolutePath() + "　（进入含 songs/ 和 list/ 的曲库根目录后，按“确认使用此选项”）";
-        if (!effectiveRoot.getAbsolutePath().equals(dir.getAbsolutePath()))
-            hint += "　[防呆] 当前不是曲库根目录，确认时会自动改用上级：" + effectiveRoot.getAbsolutePath();
-        status.setText(hint);
+        status.setText("本地存储   /   "+dir.getAbsolutePath()+"\n"+(effectiveRoot.equals(dir)?"请选择包含 songs 和 list 的曲库目录":"将使用上级曲库目录  "+effectiveRoot.getAbsolutePath()));
         final ArrayList<File> dirs = new ArrayList<>();
         File[] all = dir.listFiles();
         if (all != null) {
             java.util.Arrays.sort(all, (a, b) -> String.CASE_INSENSITIVE_ORDER.compare(a.getName(), b.getName()));
             for (File f : all) if (f.isDirectory() && !f.getName().startsWith(".")) dirs.add(f);
         }
+        if(all==null)status.setText(tr("无法读取目录，请检查存储权限或选择其他位置。"));
         final File parent = dir.getParentFile();
 
         Button useHere = button("确认使用此选项");
-        root.addView(useHere);
+        useHere.setTag("footerAction");root.addView(useHere);styleOption(useHere);
         Button up = button(parent != null ? "返回上级目录 ▲" : "返回上级目录（已在根）");
         Button toRoots = button("选择其他存储设备");
-        Button toSettings = button("返回");
-        LinearLayout nav = new LinearLayout(this);
-        nav.setOrientation(LinearLayout.HORIZONTAL);
-        nav.addView(up);
-        nav.addView(toRoots);
-        nav.addView(toSettings);
-        root.addView(nav);
-
+        Button toSettings = settingBack();
+        up.setTag("footerAction");toRoots.setTag("footerAction");
+        root.addView(up);root.addView(toRoots);
         final BaseAdapter adapter = new BaseAdapter() {
             public int getCount() { return dirs.size(); }
             public Object getItem(int p) { return dirs.get(p); }
             public long getItemId(int p) { return p; }
             public View getView(int p, View cv, ViewGroup par) {
-                LinearLayout row = new LinearLayout(MainActivity.this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setPadding(dp(14), dp(10), dp(14), dp(10));
-                row.setBackground(rowSelector());
-                TextView t = text(dirs.get(p).getName(), 18);
-                row.addView(t);
+                View row=folderCard(dirs.get(p).getName(),null);
                 return row;
             }
         };
         ListView list = new ListView(this);
-        list.setAdapter(adapter);
+        list.setAdapter(adapter);list.setDivider(new ColorDrawable(Color.TRANSPARENT));list.setDividerHeight(dp(7));
         list.setSelector(new ColorDrawable(Color.TRANSPARENT));
         list.setFocusable(true);
         list.setItemsCanFocus(false);
-        // ★12-12 遥控器焦点修复：ListView(itemsCanFocus=false)在列表顶部会吞掉 DPAD_UP，
-        // 焦点跳不回上方"返回上级目录/选择其他存储设备/返回"行。显式指定焦点出入口，
-        // 并在顶部 UP 时主动把焦点交回 nav 行（根目录时 up 被禁用，改交 toRoots）。
-        final View navUpTarget = (parent != null) ? up : toRoots;
-        if (navUpTarget.getId() == View.NO_ID) navUpTarget.setId(View.generateViewId());
-        if (list.getId() == View.NO_ID) list.setId(View.generateViewId());
-        list.setNextFocusUpId(navUpTarget.getId());
-        up.setNextFocusDownId(list.getId());
-        toRoots.setNextFocusDownId(list.getId());
-        toSettings.setNextFocusDownId(list.getId());
-        list.setOnKeyListener((v, keyCode, event) -> {
-            if (event.getAction() == KeyEvent.ACTION_DOWN
-                    && keyCode == KeyEvent.KEYCODE_DPAD_UP
-                    && list.getSelectedItemPosition() <= 0) {
-                navUpTarget.requestFocus();
-                return true;
-            }
-            return false;
-        });
-        list.setOnItemClickListener((p, view, position, id) -> browseLocalDir(dirs.get(position)));
+        if (list.getId()==View.NO_ID)list.setId(View.generateViewId());
+        useHere.setId(View.generateViewId());
+        list.setNextFocusDownId(useHere.getId());
+        for(Button item:new Button[]{toSettings,useHere,up,toRoots})item.setNextFocusUpId(list.getId());
+        list.setOnItemClickListener((p, view, position, id) -> browseLocalDir(dirs.get(position),()->browseLocalDir(dir,previous)));
         root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
 
+        root.addView(toSettings);
         useHere.setOnClickListener(v -> {
             File chosen = guessLibraryRoot(dir);  // ★防呆：选到 songs/ 子目录时自动改用曲库根
             String target = "file://" + chosen.getAbsolutePath();
             if (!chosen.getAbsolutePath().equals(dir.getAbsolutePath()))
-                Toast.makeText(MainActivity.this, "已自动修正曲库目录为上级：" + chosen.getAbsolutePath(), Toast.LENGTH_LONG).show();
+                Toast.makeText(MainActivity.this, tr("已自动修正曲库目录为上级：") + chosen.getAbsolutePath(), Toast.LENGTH_LONG).show();
             saveLocalSource(target);          // 本地路径单独存，不覆盖 SMB 凭据
             cachedCreds = new String[]{target, "", ""};
             connect(target, "", "", false);
         });
         up.setEnabled(parent != null);
-        up.setOnClickListener(v -> { if (parent != null) browseLocalDir(parent); });
+        up.setOnClickListener(v -> { if (parent != null) browseLocalDir(parent,()->browseLocalDir(dir,previous)); });
         toRoots.setOnClickListener(v -> browseLocalRoots());
-        toSettings.setOnClickListener(v -> settings(false));
+        toSettings.setOnClickListener(v -> previous.run());
         if (dirs.isEmpty()) useHere.requestFocus(); else list.requestFocus();
     }
 
@@ -8510,30 +10572,21 @@ public final class MainActivity extends Activity {
         scanUser = user == null ? "" : user;
         scanPass = password == null ? "" : password;
         final int token = ++scanGeneration;
-        screen("舞动TV · 发现共享");
-        status.setText(first ? "首次使用：正在自动查找局域网共享…" : "正在查找局域网共享…");
+        screen("局域网共享 · SMB");
+        final LinearLayout discoveryRoot=root;
+        status.setText(first ? tr("首次使用：正在自动查找局域网共享…") : tr("正在查找局域网共享…"));
         Button rescan = button("重新扫描");
         Button manual = button(first ? "选择曲库位置" : "手动输入");
-        Button back = button("返回");
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.addView(rescan); bar.addView(manual); bar.addView(back);
-        root.addView(bar);
-        back.setOnClickListener(v -> settings(false));
+        Button back = settingBack();
+        rescan.setTag("footerAction");manual.setTag("footerAction");
+        root.addView(rescan);root.addView(manual);
+        back.setOnClickListener(v -> {scanGeneration++;if(first)settings(true);else gameFileLan();});
         // 首次启动：引导改为一次性对话框，不再常驻占用共享列表的垂直空间。
         // 原常驻 5 行文字在 NAS 扫出多个共享时会把 ListView 挤到只剩一行、滚动区极矮。
         if (first) {
             ui.post(() -> {
                 try {
-                    gameDialog("第一次使用",
-                            "本应用本身不含歌曲，请先指定歌曲库的位置：\n"
-                                    + "1. 点「选择曲库位置」，选择来源：\n"
-                                    + "   · 局域网共享(NAS/电脑)：扫描，或填 smb://服务器/共享/目录\n"
-                                    + "   · U盘 / 本地文件夹：逐级找到曲库目录\n"
-                                    + "2. 曲库目录应包含 songs（歌曲包）、skin（主题）、list（索引）等文件夹。\n"
-                                    + "3. 选好后会自动返回这里，开始加载歌曲。", null,
-                            new String[]{"去选择曲库位置", "知道了"},
-                            new Runnable[]{ () -> settings(true), null });
+                    welcomeLibrary();
                 } catch (Exception ignored) {}
             });
         }
@@ -8546,48 +10599,64 @@ public final class MainActivity extends Activity {
             public View getView(int p, View cv, ViewGroup parent) {
                 SmbDiscovery.Share s = shares.get(p);
                 LinearLayout row = new LinearLayout(MainActivity.this);
-                row.setOrientation(LinearLayout.VERTICAL);
-                row.setPadding(dp(14), dp(10), dp(14), dp(10));
-                row.setBackground(rowSelector());
-                TextView a = text(s.title(), 21);
-                TextView b = text(s.subtitle(), 14);
-                b.setTextColor(theme.cMuted);
-                row.addView(a); row.addView(b);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);row.setBaselineAligned(false);
+                row.setPadding(dp(18),dp(9),dp(18),dp(9));
+                android.graphics.drawable.StateListDrawable states=new android.graphics.drawable.StateListDrawable();
+                states.addState(new int[]{android.R.attr.state_pressed},menuSurface(theme.cPressed,theme.cText));
+                states.addState(new int[]{android.R.attr.state_selected},menuSurface(theme.cFocus,withAlpha(theme.cText,170)));
+                states.addState(new int[0],menuSurface(withAlpha(theme.cPanel,232),withAlpha(theme.cText,36)));
+                row.setBackground(states);
+                View folder=menuSymbol("文件设置");folder.setDuplicateParentStateEnabled(true);
+                row.addView(folder,new LinearLayout.LayoutParams(dp(24),dp(24)){{rightMargin=dp(18);}});
+                TextView name=text(s.title(),18);name.setSingleLine(true);name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                name.setTypeface(null,android.graphics.Typeface.BOLD);
+                TextView host=text(s.url.equals("smb://"+s.host+"/")?"共享列表未读取":s.host,15);
+                TextView auth=text(s.url.equals("smb://"+s.host+"/")?"登录查看":s.needsAuth?tr("需要登录"):tr("可直接连接"),14);
+                auth.setBackground(menuSurface(withAlpha(theme.cBg,160),withAlpha(theme.cText,36)));
+                auth.setTextColor(theme.cText);auth.setGravity(Gravity.CENTER);
+                auth.setPadding(dp(14),dp(6),dp(14),dp(6));
+                host.setTextColor(theme.cText);
+                row.addView(name,new LinearLayout.LayoutParams(0,-2,1.4f));
+                row.addView(host,new LinearLayout.LayoutParams(0,-2,1f));
+                row.addView(auth);row.addView(menuSymbol("arrow"),new LinearLayout.LayoutParams(dp(16),dp(16)){{leftMargin=dp(18);}});
                 return row;
             }
         };
         ListView list = new ListView(this);
         list.setAdapter(shareAdapter);
-        list.setDividerHeight(dp(1));
+        list.setDivider(new ColorDrawable(Color.TRANSPARENT));list.setDividerHeight(dp(8));
         list.setSelector(new ColorDrawable(Color.TRANSPARENT));
         list.setFocusable(true);
         list.setItemsCanFocus(false);
         list.setOnItemClickListener((parent, view, position, id) ->
                 selectShare(shares.get(position), user, password));
         root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+        root.addView(back);
         rescan.setOnClickListener(v -> discover(user, password, false));
-        manual.setOnClickListener(v -> settings(first));
+        manual.setOnClickListener(v -> {if(first)settings(true);else gameFileLan();});
         list.requestFocus();
 
         work.execute(() -> SmbDiscovery.scan(user, password, new SmbDiscovery.Listener() {
             public void progress(String message) {
-                ui.post(() -> { if (token == scanGeneration) status.setText(message); });
+                ui.post(() -> { if (token == scanGeneration&&root==discoveryRoot)status.setText(message); });
             }
             public void found(SmbDiscovery.Share share) {
                 ui.post(() -> {
-                    if (token != scanGeneration) return;
+                    if (token != scanGeneration||root!=discoveryRoot)return;
                     shares.add(share);
                     shareAdapter.notifyDataSetChanged();
-                    if (shares.size() == 1) list.requestFocus();
+                    if (shares.size()==1&&!inGameDialog){list.requestFocus();list.setSelection(0);}
                 });
             }
             public void done(int hosts, int count) {
                 ui.post(() -> {
-                    if (token != scanGeneration) return;
-                    status.setText(count == 0
+                    if (token != scanGeneration||root!=discoveryRoot)return;
+                    int pending=0;for(SmbDiscovery.Share item:shares)if(item.url.equals("smb://"+item.host+"/"))pending++;
+                    status.setText(shares.isEmpty()
                             ? (first ? "未自动发现共享。请点「选择曲库位置」指定曲库；若用 NAS，请确认已开机且与电视在同一局域网。"
                                      : "未发现共享，请点“手动输入”或确认服务器已开启。")
-                            : "找到 " + count + " 个共享（" + hosts + " 台设备），用遥控器选择。");
+                            : hosts+" 台设备   ·   "+(shares.size()-pending)+" 个共享"+(pending>0?"   ·   "+pending+" 台未列出共享，可选择设备登录查看":""));
                 });
             }
         }));
@@ -8600,40 +10669,46 @@ public final class MainActivity extends Activity {
             promptSmbLogin(share);
             return;
         }
-        CIFSContext ctx = SingletonContext.getInstance().withCredentials(
-                new NtlmPasswordAuthenticator(null, user, password));
+        CIFSContext ctx = SmbDiscovery.context(user, password);
         try {
-            browseSmbDir(new SmbFile(share.url, ctx), ctx, user, password);
+            browseSmbDir(new SmbFile(share.url, ctx), ctx, user, password,()->discover(scanUser,scanPass,false));
         } catch (Exception e) {
-            status.setText("打开共享失败：" + e.getMessage());
+            status.setText(tr("打开共享失败：") + e.getMessage());
         }
     }
 
     /** 需要认证的共享：就地输入用户名密码，确认后保存凭据并进入子目录浏览。 */
     private void promptSmbLogin(final SmbDiscovery.Share share) {
         screen("游戏文件设置 · NAS 登录");
-        status.setText("共享「" + share.title() + "」需要用户名密码。输入后自动记住，下次不用再填。");
+        status.setText(share.url.equals("smb://"+share.host+"/")?"登录 "+share.host+" 查看共享文件夹，确认使用目录后保存。":"共享「" + share.title() + "」需要用户名密码。确认使用目录后保存。");
         final EditText user = field("用户名", scanUser, false);
         final EditText pass = field("密码", scanPass, true);
         root.addView(user); root.addView(pass);
+        final boolean serverRoot=share.url.equals("smb://"+share.host+"/");
+        final EditText target=field("共享名或路径（可选）", "",false);
+        if(serverRoot){
+            root.addView(target);
+            status.setText(tr("登录 ")+share.host+tr("，留空列出共享，或填写共享名直接进入。"));
+        }
         Button ok = button("确认并进入目录");
-        Button back = button("返回");
-        root.addView(ok); root.addView(back);
+        Button back = settingBack();
+        ok.setTag("footerAction");root.addView(ok); root.addView(back);
         ok.requestFocus();
         back.setOnClickListener(v -> discover(scanUser, scanPass, false));
         ok.setOnClickListener(v -> {
             final String u = user.getText().toString().trim();
             final String p = pass.getText().toString();
+            String sub=target.getText().toString().trim().replace('\\','/').replaceAll("^/+|/+$","");
+            if(sub.contains("://")||sub.contains("..")){status.setText("请填写共享名或相对路径");return;}
+            final String requested=share.url+(sub.isEmpty()?"":sub+"/");
             scanUser = u; scanPass = p;
-            status.setText("正在验证并进入…");
+            final LinearLayout loginPage=root;status.setText(tr("正在验证并进入…"));
             work.execute(() -> {
-                try { ShareConfig.save(MainActivity.this, share.url, u, p); clearLocalSource(); }
-                catch (Exception e) { ui.post(() -> status.setText("保存凭据失败：" + e.getMessage())); return; }
-                final CIFSContext ctx = SingletonContext.getInstance().withCredentials(
-                        new NtlmPasswordAuthenticator(null, u, p));
+                final CIFSContext ctx = SmbDiscovery.context(u, p);
                 ui.post(() -> {
-                    try { browseSmbDir(new SmbFile(share.url, ctx), ctx, u, p); }
-                    catch (Exception e) { status.setText("打开共享失败：" + e.getMessage()); }
+                    if(root!=loginPage)return;
+                    try { browseSmbDir(new SmbFile(requested, ctx), ctx, u, p,()->promptSmbLogin(share)); }
+                    catch (Exception e) { status.setText(tr("打开共享失败：") + e.getMessage()); }
                 });
             });
         });
@@ -8648,10 +10723,12 @@ public final class MainActivity extends Activity {
 
     /** SMB 目录浏览器：逐级下钻共享子目录，选中曲库根目录后连接。 */
     private void browseSmbDir(final SmbFile dir, final CIFSContext ctx,
-                              final String user, final String password) {
+                              final String user, final String password,final Runnable previous) {
         screen("局域网 · 选择曲库目录");
+        final LinearLayout browser=root;browser.setTag("smbBrowser");
+        Button goBack=settingBack();browser.addView(goBack);goBack.setOnClickListener(v->previous.run());
         final String path = dir.getPath();
-        status.setText("当前：" + path + "　（进入含 songs/ 和 list/ 的文件夹后，选“使用此目录”）");
+        status.setText("SMB   /   "+path+tr("\n请选择包含 songs 和 list 的曲库目录"));
         final ArrayList<SmbFile> dirs = new ArrayList<>();
         work.execute(() -> {
             final ArrayList<String> names = new ArrayList<>();
@@ -8661,29 +10738,30 @@ public final class MainActivity extends Activity {
                     java.util.Arrays.sort(all, (a, b) -> String.CASE_INSENSITIVE_ORDER.compare(a.getName(), b.getName()));
                     for (SmbFile f : all) {
                         try {
-                            if (f.isDirectory()) { String n = trimmed(f.getName()); if (!n.isEmpty() && !n.startsWith(".")) { dirs.add(f); names.add(n); } }
+                            if (dir.getShare()==null || f.isDirectory()) { String n = trimmed(f.getName()); if (!n.isEmpty() && !n.startsWith(".") && !(dir.getShare()==null&&n.endsWith("$"))) { dirs.add(f); names.add(n); } }
                         } catch (Exception ignored) {}
                     }
                 }
-            } catch (Exception ignored) {}
-            ui.post(() -> renderSmbBrowser(dir, dirs, ctx, user, password));
+            } catch (Exception failure) {
+                ui.post(()->{if(root==browser)status.setText(dir.getShare()==null?tr("无法列出服务器共享，请返回并指定共享名。"):failure instanceof jcifs.smb.SmbAuthException?tr("服务器拒绝访问此目录，请检查共享权限。"):tr("目录读取失败，请返回重试或手动填写共享路径。"));});
+                return;
+            }
+            ui.post(()->{if(root==browser)renderSmbBrowser(dir,dirs,ctx,user,password,previous);});
         });
     }
 
     private void renderSmbBrowser(final SmbFile here, final ArrayList<SmbFile> dirs, final CIFSContext ctx,
-                                  final String user, final String password) {
+                                  final String user, final String password,final Runnable previous) {
         Button useHere = button("确认使用此选项");
-        root.addView(useHere);
-        Button backSettings = button("返回");
-        root.addView(backSettings);
-        backSettings.setOnClickListener(v -> settings(false));
+        useHere.setTag("footerAction");root.addView(useHere);styleOption(useHere);
+        if(here.getShare()==null)useHere.setVisibility(View.GONE);
         try {
             String pp = here.getParent();
             if (pp != null && !trimmed(pp).isEmpty() && !trimmed(pp).equals(trimmed(here.getPath()))) {
                 final SmbFile parent = new SmbFile(pp, ctx);
                 Button up = button("返回上级目录 ▲");
-                root.addView(up);
-                up.setOnClickListener(v -> browseSmbDir(parent, ctx, user, password));
+                up.setTag("footerAction");root.addView(up);styleOption(up);
+                up.setOnClickListener(v -> browseSmbDir(parent,ctx,user,password,previous));
             }
         } catch (Exception ignored) {}
         final BaseAdapter adapter = new BaseAdapter() {
@@ -8691,23 +10769,20 @@ public final class MainActivity extends Activity {
             public Object getItem(int p) { return dirs.get(p); }
             public long getItemId(int p) { return p; }
             public View getView(int p, View cv, ViewGroup par) {
-                LinearLayout row = new LinearLayout(MainActivity.this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setPadding(dp(14), dp(10), dp(14), dp(10));
-                row.setBackground(rowSelector());
-                row.addView(text(trimmed(dirs.get(p).getName()), 18));
+                View row=folderCard(trimmed(dirs.get(p).getName()),null);
                 return row;
             }
         };
         ListView list = new ListView(this);
-        list.setAdapter(adapter);
+        list.setAdapter(adapter);list.setDivider(new ColorDrawable(Color.TRANSPARENT));list.setDividerHeight(dp(7));
         list.setSelector(new ColorDrawable(Color.TRANSPARENT));
         list.setFocusable(true);
         list.setItemsCanFocus(false);
-        list.setOnItemClickListener((p, view, position, id) -> browseSmbDir(dirs.get(position), ctx, user, password));
+        list.setOnItemClickListener((p, view, position, id) -> browseSmbDir(dirs.get(position),ctx,user,password,()->browseSmbDir(here,ctx,user,password,previous)));
         root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+
         if (dirs.isEmpty()) {
-            status.setText("此目录列不出子文件夹。若 NAS 需要登录，请点“返回”填写用户名密码后重新扫描；"
+            status.setText(tr("此目录列不出子文件夹。若 NAS 需要登录，请点“返回”填写用户名密码后重新扫描；")
                     + "若此目录就是曲库根，直接按“确认使用此选项”。");
         }
         useHere.setOnClickListener(v -> {
@@ -8724,23 +10799,31 @@ public final class MainActivity extends Activity {
                     String pp = here.getParent();
                     if (pp != null && !trimmed(pp).isEmpty() && !trimmed(pp).equals(trimmed(here.getPath()))) {
                         chosen = new SmbFile(pp, ctx);
-                        Toast.makeText(MainActivity.this, "已自动修正曲库目录为上级：" + chosen.getPath(), Toast.LENGTH_LONG).show();
+                        Toast.makeText(MainActivity.this, tr("已自动修正曲库目录为上级：") + chosen.getPath(), Toast.LENGTH_LONG).show();
                     }
                 }
             } catch (Exception ignored) {}
             String target = chosen.getPath();
             if (!target.endsWith("/")) target += "/";
             final String t = target;
-            status.setText("正在保存并连接…");
+            status.setText(tr("正在保存并连接…"));
             work.execute(() -> {
                 try {
                     ShareConfig.save(MainActivity.this, t, user, password);
-                    clearLocalSource();   // 改用 NAS 后清掉本地源
-                } catch (Exception e) { ui.post(() -> status.setText("保存失败：" + e.getMessage())); return; }
+                    selectSmb();   // 改用 NAS 后清掉本地源
+                } catch (Exception e) { ui.post(() -> status.setText(tr("保存失败：") + e.getMessage())); return; }
                 ui.post(() -> { cachedCreds = new String[]{t, user, password}; connect(t, user, password, false); });
             });
         });
-        if (dirs.isEmpty()) useHere.requestFocus(); else list.requestFocus();
+        if(currentSettingBack!=null&&currentSettingBack.getParent() instanceof LinearLayout){
+            LinearLayout existing=(LinearLayout)currentSettingBack.getParent();
+            if(existing!=root&&existing.getParent() instanceof FrameLayout){
+                ((FrameLayout)existing.getParent()).removeView(existing);
+                existing.removeView(currentSettingBack);root.addView(currentSettingBack);
+                dockSettings(root,currentSettingBack);
+            }
+        }
+        if (dirs.isEmpty()) {if(here.getShare()==null)currentSettingBack.requestFocus();else useHere.requestFocus();} else list.requestFocus();
     }
 
     /** 递归收集目录下所有文件（含子文件夹）：byName 供侧载匹配，pkgs 收集歌曲包。 */
@@ -8835,27 +10918,18 @@ public final class MainActivity extends Activity {
 
     /** ★0.1007 加载后台预设的「未知版本默认Logo」：options→unknown_version_image_url→站点图片→内存。
      *  找不到已启用版本对应logo时由 verLogoBitmapFor 兜底使用；失败静默。 */
+    private HomeFeed homeFeed;
     private void loadUnknownVersionLogo() {
-        if (BuildConfig.PUBLIC_EDITION) return;
-        BOARD_EXECUTOR.execute(() -> {
-            try {
-                org.json.JSONObject o = ScoreApi.options();
-                if (o == null) return;
-                String url = o.optString("unknown_version_image_url", "");
-                if (url == null || url.isEmpty()) return;
-                byte[] raw = ScoreApi.siteImage(url); // 已带 X-API-Key
-                if (raw == null || raw.length == 0) return;
-                Bitmap bm = BitmapFactory.decodeByteArray(raw, 0, raw.length);
-                if (bm == null) return;
-                final Bitmap shadowed = addShadowToLogo(bm);
-                if (shadowed == null) return;
-                ui.post(() -> {
-                    unknownVersionLogo = shadowed;
-                    // 覆盖通用回退 key，使所有 requestIcon(..., "list/verlogo/jd.png") 显示点自动兜底
-                    iconCache.put("list/verlogo/jd.png", shadowed);
-                    refreshAllAdapters();
-                });
-            } catch (Exception ignored) {}
+        homeFeed.refresh(()->{
+            if(isFinishing()||isDestroyed())return;
+            Bitmap logo=homeFeed.logo();
+            if(logo==null)return;
+            File rootForLogo=localRoot;
+            if(rootForLogo!=null&&!themeWork.isShutdown())themeWork.execute(()->homeFeed.syncLocalLibrary(rootForLogo));
+            unknownVersionLogo=addShadowToLogo(logo);
+            iconCache.put("list/verlogo/dtv.png",unknownVersionLogo);
+            refreshAllAdapters();
+            if(homeHeroStripFront!=null&&homeHeroStripFront.isAttachedToWindow()){homeCoverRels=null;loadHomeHeroCovers();}
         });
     }
 
@@ -9203,6 +11277,7 @@ public final class MainActivity extends Activity {
                 String path = s.optString("path", "");   // songs/xxx.ipk
                 String map = s.optString("map", "");
                 String name = s.optString("name", "");
+                if(battleSong(path)||battleSong(name)||battleSong(map)||battleSong(s.optString("id","")))continue;
                 if (name.isEmpty()) {
                     String[] parts = path.split("/");
                     name = parts[parts.length - 1];
@@ -9257,9 +11332,9 @@ public final class MainActivity extends Activity {
 
     /** ★01:34 WebDAV 秒开：读 list/song_index.json，用现成元数据直接构建列表（等价本地索引模式），
      *  避免逐包联网打开 IPK（1448 首会卡很久）。返回 null 表示无索引，调用方回退旧扫描路径。 */
-    private ArrayList<SongRef> refsFromIndexWebDav(WebDavSource.Config cfg) {
+    private ArrayList<SongRef> refsFromIndexWebDav(WebDavSource.Config cfg,byte[] b) {
         try {
-            byte[] b = cfg.readSmall("list/song_index.json");
+
             if (b == null || b.length == 0) return null;
             JSONObject obj = new JSONObject(new String(b, StandardCharsets.UTF_8));
             if (obj.optInt("version", 0) < 1) return null;
@@ -9273,6 +11348,7 @@ public final class MainActivity extends Activity {
                     String path = s.optString("path", "");   // songs/xxx.jdtv
                     String map = s.optString("map", "");
                     String name = s.optString("name", "");
+                    if(battleSong(path)||battleSong(name)||battleSong(map)||battleSong(s.optString("id","")))continue;
                     if (name.isEmpty()) {
                         String[] parts = path.split("/");
                         name = parts[parts.length - 1];
@@ -9323,81 +11399,6 @@ public final class MainActivity extends Activity {
     //   list/song_index_extra.json；封面抽成同名小图存 list/covers/<ipk同名>.jpg。
     //   任何一步失败都静默跳过，绝不影响主索引和老歌；下次启动会重新比对再补。
     private static final String EXTRA_INDEX_REL = "list/song_index_extra.json";
-
-    /** IPK 相对路径（相对曲库根，如 songs/xxx.ipk）集合：本机 File 源。 */
-    private void collectPkgPathsFile(File dir, String sub, java.util.Set<String> out, int depth) {
-        if (depth > 8) return;
-        File[] list = dir.listFiles();
-        if (list == null) return;
-        for (File f : list) {
-            String rel = sub.isEmpty() ? f.getName() : sub + "/" + f.getName();
-            if (f.isDirectory()) collectPkgPathsFile(f, rel, out, depth + 1);
-            else if (isPackage(f.getName())) out.add(rel);
-        }
-    }
-
-    /** IPK 相对路径集合：SMB 源。 */
-    private void collectPkgPathsSmb(SmbFile dir, String sub, java.util.Set<String> out, int depth) {
-        if (depth > 8) return;
-        SmbFile[] list;
-        try { list = dir.listFiles(); } catch (Exception e) { return; }
-        for (SmbFile f : list) {
-            String n = f.getName();
-            // ★12-12 修复：jcifs-ng 2.1.10 在此 SMB 共享上 getName()/URL 末段会把相对路径 songs/xxx
-            // 变成去斜杠的 songsmaps_xxx（根目录伪包同名），导致扫描误判。统一还原为真实包文件名 xxx。
-            if (n.toLowerCase(java.util.Locale.ROOT).startsWith("songsmaps_"))
-                n = n.substring(5); // 去掉 "songs" 前缀，还原 maps_xxx.jdtv
-            else if (n.toLowerCase(java.util.Locale.ROOT).startsWith("songs") && !n.toLowerCase(java.util.Locale.ROOT).startsWith("songs/"))
-                n = n.substring(5);
-            if (n.equals(".") || n.equals("..")) continue;
-            String rel = sub.isEmpty() ? n : sub + "/" + n;
-            try {
-                if (f.isDirectory()) collectPkgPathsSmb(f, rel, out, depth + 1);
-                else if (isPackage(n)) out.add(rel);
-            } catch (Exception ignored) {}
-        }
-    }
-
-    /** 0.1007：过滤掉本地/网络曲库里文件已被删除的歌曲，避免列表留幽灵歌。
-     *  只查 localFile(本机File源) 与 smb(SMB源)；SAF(Uri) 无法低成本判存在，跳过。返回保留数。 */
-    private int filterMissingFiles(ArrayList<SongRef> refs) {
-        if (refs == null) return 0;
-        int removed = 0;
-        for (int i = refs.size() - 1; i >= 0; i--) {
-            SongRef r = refs.get(i);
-            if (r == null) { refs.remove(i); removed++; continue; }
-            boolean missing = false;
-            try {
-                if (r.webdavUrl != null) missing = false; // WebDAV：联网过滤交给专用流程，避免网络抖动误删
-                else if (r.localFile != null) missing = !r.localFile.isFile();
-                else if (r.smb != null) missing = !r.smb.exists();
-            } catch (Exception ignored) { missing = false; } // 网络抖动判不出 → 保留，避免误删
-            if (missing) { refs.remove(i); removed++; }
-        }
-        if (removed > 0) Log.i(TAG, "FILTER missing songs removed: " + removed);
-        return removed;
-    }
-
-    /** ★12-11：后台过滤已删除歌曲，不阻塞启动页；若列表已显示则原地更新。 */
-    private void filterMissingFilesAsync(ArrayList<SongRef> refs) {
-        if (refs == null) return;
-        work.execute(() -> {
-            int removed = filterMissingFiles(refs);
-            if (removed <= 0) return;
-            ui.post(() -> {
-                if (currentRefs != refs || currentSongs == null) return; // 已切到别的列表：下次进入自然生效
-                java.util.HashSet<SongRef> keep = new java.util.HashSet<>(refs);
-                for (int i = currentSongs.size() - 1; i >= 0; i--) {
-                    Song s = currentSongs.get(i);
-                    if (s != null && !s.placeholder && s.ref != null && !keep.contains(s.ref)) currentSongs.remove(i);
-                }
-                songGridRealCount = refs.size();
-                applySongSort(currentSongs);
-                songSortVisible = adapter != null ? adapter.songs : currentSongs;
-                refreshAllAdapters();
-            });
-        });
-    }
 
     /** 主索引里已有的 ipk path 集合（大小写不敏感）。 */
     private java.util.Set<String> indexPathSet(JSONObject idx) {
@@ -9537,7 +11538,7 @@ public final class MainActivity extends Activity {
                 String label = dirs.size() == 1 ? baseName : baseName + " · " + shortMap(dir);
                 e.put("name", label);
                 e.put("jdtv", isJdtv);
-                String id = baseName, artist = "", year = "", coach = "", original = "", difficulty = "";
+                String id = baseName, title = label, artist = "", year = "", coach = "", original = "", difficulty = "", sweat = "";
                 try {
                     SongRef probe = new SongRef(baseName, null, null, null, null, dir);
                     JSONObject desc = json(ipk, probe, "songdesc.tpl.ckd");
@@ -9546,7 +11547,9 @@ public final class MainActivity extends Activity {
                         JSONObject c = comps.getJSONObject(i);
                         if (!"JD_SongDescTemplate".equals(c.optString("__class"))) continue;
                         id = c.optString("MapName", baseName);
+                        title = c.optString("Title", label);
                         artist = c.optString("Artist", "");
+                        if(c.has("SweatDifficulty"))sweat=String.valueOf(c.optInt("SweatDifficulty"));
                         year = String.valueOf(c.optInt("JDVersion", 0));
                         coach = String.valueOf(c.optInt("NumCoach", 0));
                         original = String.valueOf(c.optInt("OriginalJDVersion", 0));
@@ -9554,179 +11557,26 @@ public final class MainActivity extends Activity {
                         break;
                     }
                 } catch (Exception ignored) {}
+                int versionSeparator=baseName.indexOf('_');
+                if(versionSeparator>0){
+                    String versionId=baseName.substring(0,versionSeparator);
+                    if(versionId.matches("[0-9]+"))original=versionId;
+                }
                 e.put("id", id);
                 e.put("uid", id + "|" + rel + "|" + dir);
-                e.put("title", label);
+                e.put("title", title.isEmpty()?label:title);
                 e.put("artist", artist);
                 e.put("year", year);
                 e.put("coach", coach);
                 e.put("original", original);
                 e.put("difficulty", difficulty);
+                if(!sweat.isEmpty())e.put("sweat",sweat);
                 if (coverRel != null && !coverRel.isEmpty()) e.put("cover", coverRel);
                 out.put(e);
             } catch (Exception ignored) {}
         }
     }
 
-    /**
-     * 增量同步（本机 File 源）：扫 songs/ 找主索引+附加索引都没有的 ipk，读元数据+存同名封面，
-     * 追加进附加索引并写回；新条目转成 SongRef 追加到 refs。返回新增条目数。
-     */
-        private int syncExtraSongs(File root, JSONObject mainIdx, ArrayList<SongRef> refs, ExtraScanProgress cb) {
-        try {
-            java.util.Set<String> all = new java.util.HashSet<>();
-            collectPkgPathsFile(new File(root, "songs"), "", all, 0);
-            if (all.isEmpty()) return 0;
-            java.util.Set<String> mainPaths = indexPathSet(mainIdx);
-            JSONObject extra = readExtraIndex(root);
-            JSONArray oldExtra = extra != null ? extra.optJSONArray("songs") : null;
-            // 找出主索引+附加索引都没有的新 ipk（纯路径比对，很快）
-            java.util.Set<String> known = new java.util.HashSet<>(mainPaths);
-            if (oldExtra != null) for (int i = 0; i < oldExtra.length(); i++) {
-                try {
-                    String p = oldExtra.getJSONObject(i).optString("path", "");
-                    if (!p.isEmpty()) known.add(p.toLowerCase(Locale.ROOT));
-                } catch (Exception ignored) {}
-            }
-            ArrayList<String> pending = new ArrayList<>();
-            for (String rel : all) if (!known.contains(rel.toLowerCase(Locale.ROOT))) pending.add(rel);
-            java.util.Collections.sort(pending, String.CASE_INSENSITIVE_ORDER);
-            if (cb != null) cb.onBegin(pending.size()); // 总数已知 → 先显示"正在导入 0/N"
-            // 重建附加索引数组：保留文件仍在的旧条目
-            JSONArray extraArr = new JSONArray();
-            if (oldExtra != null) for (int i = 0; i < oldExtra.length(); i++) {
-                try {
-                    JSONObject e = oldExtra.getJSONObject(i);
-                    String p = e.optString("path", "");
-                    if (p.isEmpty() || mainPaths.contains(p.toLowerCase(Locale.ROOT))) continue;
-                    if (!all.contains(p)) continue; // 文件已删除 → 丢弃
-                    extraArr.put(e);
-                } catch (Exception ignored) {}
-            }
-            if (extraArr.length() > 0) {
-                JSONObject tmp = new JSONObject();
-                tmp.put("songs", extraArr);
-                refs.addAll(refsFromIndex(tmp, null, null, null, null, root));
-            }
-            // 逐个慢速导入（读元数据+存封面），每导入一个回传进度
-            ArrayList<String> added = new ArrayList<>();
-            int total = pending.size();
-            for (int idx = 0; idx < pending.size(); idx++) {
-                String rel = pending.get(idx);
-                if (cb != null) cb.onImport(idx + 1, total, rel.substring(rel.lastIndexOf('/') + 1));
-                Ipk ipk = null;
-                try {
-                    ipk = new Ipk(new File(root, rel));
-                    String coverRel = saveExtraCover(root, ipk, rel);
-                    JSONArray entries = new JSONArray();
-                    buildExtraEntries(ipk, rel, coverRel, entries);
-                    if (entries.length() == 0) continue;
-                    for (int i = 0; i < entries.length(); i++) extraArr.put(entries.getJSONObject(i));
-                    JSONObject tmp = new JSONObject();
-                    tmp.put("songs", entries);
-                    refs.addAll(refsFromIndex(tmp, null, null, null, null, root));
-                    added.add(rel);
-                } catch (Exception e) {
-                    Log.i(TAG, "EXTRA add failed " + rel + ": " + e.getMessage());
-                } finally {
-                    if (ipk != null) try { ipk.close(); } catch (Exception ignored) {}
-                }
-            }
-            boolean changed = !added.isEmpty();
-            if (oldExtra == null || oldExtra.length() != extraArr.length()) changed = true;
-            if (changed) {
-                JSONObject out = new JSONObject();
-                out.put("version", 1);
-                out.put("songs", extraArr);
-                out.put("generated", new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.ROOT).format(new java.util.Date()));
-                writeExtraIndex(root, out);
-                Log.i(TAG, "EXTRA songs added: " + added.size());
-            }
-            if (cb != null) cb.onDone(added.size());
-            return added.size();
-        } catch (Exception e) {
-            Log.i(TAG, "syncExtraSongs failed: " + e.getMessage());
-            if (cb != null) cb.onDone(0);
-            return 0;
-        }
-    }
-
-    /** 增量同步（SMB 源），逻辑同 syncExtraSongs。 */
-        private int syncExtraSongsSmb(SmbFile root, CIFSContext ctx, JSONObject mainIdx, ArrayList<SongRef> refs, ExtraScanProgress cb) {
-        try {
-            java.util.Set<String> all = new java.util.HashSet<>();
-            collectPkgPathsSmb(new SmbFile(root, "songs"), "songs", all, 0);
-            if (all.isEmpty()) return 0;
-            java.util.Set<String> mainPaths = indexPathSet(mainIdx);
-            JSONObject extra = readExtraIndexSmb(root);
-            JSONArray oldExtra = extra != null ? extra.optJSONArray("songs") : null;
-            java.util.Set<String> known = new java.util.HashSet<>(mainPaths);
-            if (oldExtra != null) for (int i = 0; i < oldExtra.length(); i++) {
-                try {
-                    String p = oldExtra.getJSONObject(i).optString("path", "");
-                    if (!p.isEmpty()) known.add(p.toLowerCase(Locale.ROOT));
-                } catch (Exception ignored) {}
-            }
-            ArrayList<String> pending = new ArrayList<>();
-            for (String rel : all) if (!known.contains(rel.toLowerCase(Locale.ROOT))) pending.add(rel);
-            java.util.Collections.sort(pending, String.CASE_INSENSITIVE_ORDER);
-            if (cb != null) cb.onBegin(pending.size());
-            JSONArray extraArr = new JSONArray();
-            if (oldExtra != null) for (int i = 0; i < oldExtra.length(); i++) {
-                try {
-                    JSONObject e = oldExtra.getJSONObject(i);
-                    String p = e.optString("path", "");
-                    if (p.isEmpty() || mainPaths.contains(p.toLowerCase(Locale.ROOT))) continue;
-                    if (!all.contains(p)) continue;
-                    extraArr.put(e);
-                } catch (Exception ignored) {}
-            }
-            if (extraArr.length() > 0) {
-                JSONObject tmp = new JSONObject();
-                tmp.put("songs", extraArr);
-                refs.addAll(refsFromIndex(tmp, root, null, ctx, null));
-            }
-            ArrayList<String> added = new ArrayList<>();
-            int total = pending.size();
-            for (int idx = 0; idx < pending.size(); idx++) {
-                String rel = pending.get(idx);
-                if (cb != null) cb.onImport(idx + 1, total, rel.substring(rel.lastIndexOf('/') + 1));
-                Ipk ipk = null;
-                try {
-                    ipk = new Ipk(new SmbFile(root, rel));
-                    String coverRel = saveExtraCoverSmb(root, ipk, rel);
-                    JSONArray entries = new JSONArray();
-                    buildExtraEntries(ipk, rel, coverRel, entries);
-                    if (entries.length() == 0) continue;
-                    for (int i = 0; i < entries.length(); i++) extraArr.put(entries.getJSONObject(i));
-                    JSONObject tmp = new JSONObject();
-                    tmp.put("songs", entries);
-                    refs.addAll(refsFromIndex(tmp, root, null, ctx, null));
-                    added.add(rel);
-                } catch (Exception e) {
-                    Log.i(TAG, "EXTRA add(SMB) failed " + rel + ": " + e.getMessage());
-                } finally {
-                    if (ipk != null) try { ipk.close(); } catch (Exception ignored) {}
-                }
-            }
-            boolean changed = !added.isEmpty();
-            if (oldExtra == null || oldExtra.length() != extraArr.length()) changed = true;
-            if (changed) {
-                JSONObject out = new JSONObject();
-                out.put("version", 1);
-                out.put("songs", extraArr);
-                out.put("generated", new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.ROOT).format(new java.util.Date()));
-                writeExtraIndexSmb(root, out);
-                Log.i(TAG, "EXTRA songs added(SMB): " + added.size());
-            }
-            if (cb != null) cb.onDone(added.size());
-            return added.size();
-        } catch (Exception e) {
-            Log.i(TAG, "syncExtraSongsSmb failed: " + e.getMessage());
-            if (cb != null) cb.onDone(0);
-            return 0;
-        }
-    }
 
     private void closeIn(InputStream in) {
         if (in == null) return;
@@ -9751,9 +11601,9 @@ public final class MainActivity extends Activity {
         }
         String tname = SkinTheme.currentName(this);
         // 旧主题被移除/改名后，不能把已不存在的目录当成当前主题，退回 default（没有则第一个）。
-        if (!themeNames.isEmpty() && !themeNames.contains(tname)) {
+        if (!found.isEmpty() && !themeNames.contains(tname)) {
             tname = themeNames.contains("default") ? "default" : themeNames.get(0);
-            SkinTheme.saveName(this, tname);
+            // 临时缺少该皮肤时仅本次回退，保留用户选择。
         }
         if (!themeNames.contains(tname)) themeNames.add(0, tname);
         String dir = "skin/" + tname + "/";
@@ -9771,7 +11621,7 @@ public final class MainActivity extends Activity {
                 Uri cu = findLocalUri(treeRoot, dir + "skin.json");
                 if (cu != null) in = getContentResolver().openInputStream(cu);
             }
-            t = SkinTheme.parse(tname, in);
+            t = parseWithLanguage(tname, in);
         } catch (Exception e) {
             Log.w(TAG, "THEME config: " + e);
         } finally {
@@ -9785,7 +11635,10 @@ public final class MainActivity extends Activity {
         String rel = "skin/" + folder + "/skin.json";
         InputStream in = null;
         try {
-            if (localRoot != null) {
+            if(webdavCfg!=null){
+                byte[] raw=webdavCfg.readSmall("skin/"+android.net.Uri.encode(folder)+"/skin.json");
+                in=new java.io.ByteArrayInputStream(raw);
+            }else             if (localRoot != null) {
                 File cf = findLibFile(rel);
                 if (cf != null) in = new FileInputStream(cf);
             } else if (themeRootSmb != null) {
@@ -9798,13 +11651,13 @@ public final class MainActivity extends Activity {
             if (in != null) {
                 JSONObject o = new JSONObject(new String(readAll(in, 200_000), StandardCharsets.UTF_8));
                 String nm = o.optString("name", "");
-                if (!nm.isEmpty()) return nm;
+                return (nm.isEmpty()?folder:nm)+"   ·   "+SkinTheme.langLabel(o);
             }
         } catch (Exception ignored) {
         } finally {
             closeIn(in);
         }
-        return "default".equals(folder) ? "默认 · 深粉" : folder;
+        return folder+"   ·   —";
     }
 
     /** 列表显示后异步把 bg.mp4 复制到本地缓存（几百 KB），再硬解循环播放，不阻塞启动。 */
@@ -9822,6 +11675,8 @@ public final class MainActivity extends Activity {
                 if (localRoot != null) {
                     File gf = findLibFile(dir + t.bgFile);
                     if (gf != null) gi = new FileInputStream(gf);
+                } else if(webdavCfg!=null){
+                    gi=new java.io.ByteArrayInputStream(webdavCfg.readSmall(dir+t.bgFile));
                 } else if (smbRoot != null) {
                     SmbFile gf = new SmbFile(smbRoot, dir + t.bgFile);
                     if (gf.exists()) gi = gf.getInputStream();
@@ -9947,7 +11802,426 @@ public final class MainActivity extends Activity {
     }
 
     /** 本地曲库连接（跨品牌通用）：纯 File API，不依赖 SAF/DocumentsUI。 */
+
+    private interface PackageReader {
+        Ipk open() throws IOException;
+    }
+
+    private static final class LibraryPackage {
+        final String path, stamp;
+        final PackageReader reader;
+
+        LibraryPackage(String path, long bytes, String changeTag, PackageReader reader) {
+            this.path = path;
+            this.stamp = "pad3:" + bytes + ":" + changeTag;
+            this.reader = reader;
+        }
+    }
+
+    private volatile LibraryScan activeLibraryScan;
+
+    private final class LibraryScan {
+        final File local, snapshotFile;
+        final SmbFile smb;
+        final WebDavSource.Config dav;
+        final CIFSContext context;
+        final String label;
+        boolean busy;
+        TextView menuStatus;
+        JSONObject startupPrimary;
+
+        LibraryScan(File local, SmbFile smb, CIFSContext context, WebDavSource.Config dav, String label) {
+            this.local = local;
+            this.smb = smb;
+            this.context = context;
+            this.dav = dav;
+            this.label = label;
+            String source = local != null ? local.getAbsolutePath() : smb != null ? smb.getPath() : dav.base + "\n" + dav.user;
+            snapshotFile = new File(getFilesDir(), "library-" + java.util.UUID.nameUUIDFromBytes(source.getBytes(StandardCharsets.UTF_8)) + ".json");
+        }
+
+        JSONObject readSnapshot() {
+            android.util.AtomicFile cache = new android.util.AtomicFile(snapshotFile);
+            try (InputStream in = cache.openRead()) {
+                JSONObject index = new JSONObject(new String(readAll(in, 40_000_000), StandardCharsets.UTF_8));
+                return index.optJSONArray("songs") == null ? null : index;
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+
+        JSONObject readPrimary() throws Exception {
+            if (local != null) {
+                File file = new File(local, "list/song_index.json");
+                if (!file.isFile()) return null;
+                try (InputStream in = new java.io.FileInputStream(file)) {
+                    return new JSONObject(new String(readAll(in, 40_000_000), StandardCharsets.UTF_8));
+                }
+            }
+            if (smb != null) return readIndexSmb(smb, context);
+            byte[] bytes = dav.readSmall("list/song_index.json");
+            return bytes == null ? null : new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+        }
+
+        ArrayList<SongRef> makeRefs(JSONObject index) {
+            if (index == null) return new ArrayList<>();
+            if (dav == null) return refsFromIndex(index, smb, null, context, null, local);
+            ArrayList<SongRef> refs = refsFromIndexWebDav(dav, index.toString().getBytes(StandardCharsets.UTF_8));
+            return refs == null ? new ArrayList<>() : refs;
+        }
+
+        void listLocalPackages(File dir, String prefix, Map<String, LibraryPackage> packages,
+                               Map<String, String> sidecars, int depth) throws IOException {
+            if (depth > 8) throw new IOException("曲库目录超过 8 层");
+            File[] children = dir.listFiles();
+            if (children == null) throw new IOException("无法读取曲库目录");
+            for (File child : children) {
+                String name = child.getName(), rel = prefix + name;
+                if (child.isDirectory()) {
+                    if (scanLibrarySubdir(name)) listLocalPackages(child, rel + "/", packages, sidecars, depth + 1);
+                } else {
+                    if (isPackage(name)) packages.put(libraryPath(rel), new LibraryPackage(rel, child.length(),
+                            String.valueOf(child.lastModified()), () -> new Ipk(child)));
+                    else if (!sidecars.containsKey(name)) sidecars.put(name, rel);
+                }
+            }
+        }
+
+        void listSmbPackages(SmbFile dir, String prefix, Map<String, LibraryPackage> packages,
+                             Map<String, String> sidecars, int depth) throws Exception {
+            if (depth > 8) throw new IOException("曲库目录超过 8 层");
+            for (SmbFile child : dir.listFiles()) {
+                String childPath = child.getURL().getPath();
+                String parentPath = dir.getURL().getPath();
+                String name = childPath.startsWith(parentPath) ? childPath.substring(parentPath.length()) : child.getName();
+                if (name.endsWith("/")) name = name.substring(0, name.length() - 1);
+                if (name.isEmpty() || name.indexOf('/') >= 0) throw new IOException("SMB 返回无效的歌曲路径");
+                String rel = prefix + name;
+                if (child.isDirectory()) {
+                    if (scanLibrarySubdir(name)) listSmbPackages(child, rel + "/", packages, sidecars, depth + 1);
+                } else {
+                    if (isPackage(name)) packages.put(libraryPath(rel), new LibraryPackage(rel, child.length(),
+                            String.valueOf(child.lastModified()), () -> new Ipk(child)));
+                    else if (!sidecars.containsKey(name)) sidecars.put(name, rel);
+                }
+            }
+        }
+
+        void listDavPackages(String url, String prefix, List<WebDavSource.Entry> entries,
+                             Map<String, LibraryPackage> packages, java.util.Set<String> visited, int depth) throws Exception {
+            if (!visited.add(url)) return;
+            if (depth > 8) throw new IOException("曲库目录超过 8 层");
+            for (WebDavSource.Entry item : entries) {
+                String rel = prefix + item.name;
+                if (item.dir) {
+                    if (scanLibrarySubdir(item.name))
+                        listDavPackages(item.url, rel + "/", dav.list(item.url), packages, visited, depth + 1);
+                } else if (isPackage(item.name)) {
+                    packages.put(libraryPath(rel), new LibraryPackage(rel, item.size, item.changeTag,
+                            () -> new Ipk(new WebDavSource.Reader(dav, item.url, true))));
+                }
+            }
+        }
+
+        void listPackages(Map<String, LibraryPackage> packages, Map<String, String> sidecars) throws Exception {
+            if (local != null) {
+                File songs = new File(local, "songs");
+                boolean standard = songs.isDirectory();
+                listLocalPackages(standard ? songs : local, standard ? "songs/" : "", packages, sidecars, 0);
+            } else if (smb != null) {
+                SmbFile songs = new SmbFile(smb, "songs/");
+                boolean standard = songs.isDirectory();
+                listSmbPackages(standard ? songs : smb, standard ? "songs/" : "", packages, sidecars, 0);
+            } else {
+                List<WebDavSource.Entry> entries = dav.list(dav.base + "/");
+                WebDavSource.Entry songs = null;
+                for (WebDavSource.Entry entry : entries)
+                    if (entry.dir && "songs".equalsIgnoreCase(entry.name)) { songs = entry; break; }
+                java.util.Set<String> visited = new HashSet<>();
+                if (songs != null) listDavPackages(songs.url, songs.name + "/", dav.list(songs.url), packages, visited, 0);
+                else listDavPackages(dav.base + "/", "", entries, packages, visited, 0);
+            }
+        }
+
+        void saveSnapshot(JSONObject index) throws IOException {
+            writeLibraryJson(new android.util.AtomicFile(snapshotFile), index);
+        }
+
+        void saveSharedIndex(JSONObject index, boolean replaceGenerated) throws Exception {
+            if (local != null) {
+                File file = new File(local, "list/song_index.json"), parent = file.getParentFile();
+                if (file.exists()) {
+                    JSONObject current = readPrimary();
+                    if (!replaceGenerated || current == null || !index.optString("generatedBy").equals(current.optString("generatedBy"))) return;
+                }
+                if (!parent.isDirectory() && !parent.mkdirs()) throw new IOException("无法创建 list 文件夹");
+                writeLibraryJson(new android.util.AtomicFile(file), index);
+            } else if (smb != null) {
+                SmbFile list = new SmbFile(smb, "list/");
+                if (!list.exists()) list.mkdirs();
+                SmbFile target = new SmbFile(list, "song_index.json");
+                JSONObject previous=null;
+                if (target.exists()) {
+                    previous=readPrimary();
+                    if (!replaceGenerated || previous==null || !index.optString("generatedBy").equals(previous.optString("generatedBy"))) return;
+                }
+                byte[] bytes=index.toString().getBytes(StandardCharsets.UTF_8);
+                SmbFile pending = new SmbFile(list, "song_index-" + java.util.UUID.randomUUID() + ".tmp");
+                try {
+                    try (java.io.OutputStream out = pending.getOutputStream()) { out.write(bytes); }
+                    try {
+                        pending.renameTo(target,replaceGenerated);
+                    }catch(jcifs.smb.SmbException renameFailure){
+                        // Some NAS shares permit writing a file but refuse atomic replacement by rename.
+                        if(previous==null)throw renameFailure;
+                        JSONObject current=readPrimary();
+                        if(current==null||!previous.toString().equals(current.toString()))throw renameFailure;
+                        byte[] original=current.toString().getBytes(StandardCharsets.UTF_8);
+                        try(jcifs.SmbRandomAccess out=target.openRandomAccess("rw")){
+                            try{
+                                out.write(bytes);
+                                out.setLength(bytes.length);
+                            }catch(IOException writeFailure){
+                                try{out.seek(0);out.write(original);out.setLength(original.length);}
+                                catch(IOException restoreFailure){writeFailure.addSuppressed(restoreFailure);}
+                                throw writeFailure;
+                            }
+                        }
+                    }
+                } finally {
+                    try { if (pending.exists()) pending.delete(); } catch (Exception ignored) {}
+                }
+            }
+        }
+
+        void report(String message, boolean notify) {
+            ui.post(() -> {
+                if (activeLibraryScan != this || isDestroyed()) return;
+                if (menuStatus != null && menuStatus.isAttachedToWindow())
+                    menuStatus.setText(currentSourceLine() + "\n" + message);
+                else if (notify) Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show();
+                if (menuStatus != null && !menuStatus.isAttachedToWindow()) menuStatus = null;
+            });
+        }
+
+        void start(boolean manual, TextView feedback) {
+            if (feedback != null) menuStatus = feedback;
+            if (busy) {
+                report(tr("正在刷新歌曲列表…"), false);
+                return;
+            }
+            busy = true;
+            report(tr("正在刷新歌曲列表…"), false);
+            startExtraImportAsync(() -> {
+                try {
+                    runScan(manual);
+                } catch (Exception failure) {
+                    Log.w(TAG, "Library refresh failed", failure);
+                    report(tr("刷新失败，已保留原歌曲列表"), manual || allRefs == null || allRefs.isEmpty());
+                } finally {
+                    ui.post(() -> busy = false);
+                }
+            });
+        }
+
+        void runScan(boolean manual) throws Exception {
+            JSONObject previous = readSnapshot();
+            JSONObject primary = null;
+            boolean primaryReadable = true;
+            try { primary = manual ? readPrimary() : startupPrimary; }
+            catch (Exception ignored) { primaryReadable = false; }
+            JSONObject extra = local != null ? readExtraIndex(local) : smb != null ? readExtraIndexSmb(smb) : null;
+            Map<String, JSONArray> oldRows = libraryRows(previous);
+            Map<String, JSONArray> seedRows = libraryRows(primary);
+            for (Map.Entry<String, JSONArray> row : libraryRows(extra).entrySet())
+                if (!seedRows.containsKey(row.getKey())) seedRows.put(row.getKey(), row.getValue());
+            boolean firstScan = previous == null && seedRows.isEmpty();
+            String primaryStamp = primary != null && !primary.has("generatedBy")
+                    ? java.util.UUID.nameUUIDFromBytes(primary.toString().getBytes(StandardCharsets.UTF_8)).toString() : "";
+            boolean primaryChanged = !primaryStamp.isEmpty()
+                    && (previous == null || !primaryStamp.equals(previous.optString("primaryStamp")));
+            JSONObject oldStamps = previous == null ? null : previous.optJSONObject("stamps");
+            Map<String, LibraryPackage> files = new LinkedHashMap<>();
+            Map<String, String> sidecars = new HashMap<>();
+            listPackages(files, sidecars);
+            JSONObject stamps = new JSONObject();
+            JSONArray results = new JSONArray();
+            int added = 0, updated = 0, skipped = 0, done = 0;
+            boolean wroteInitialIndex=false;
+            String owner = isPackage("song.ipk") ? "dtv-ipk" : "dtv";
+            if(activeLibraryScan==this&&dav==null&&primaryReadable&&primary==null&&previous!=null
+                    && owner.equals(previous.optString("generatedBy"))&&previous.optJSONArray("songs").length()>0){
+                try{saveSharedIndex(previous,false);wroteInitialIndex=true;}
+                catch(Exception failure){Log.w(TAG,"Could not restore shared index from cache",failure);}
+            }
+            for (Map.Entry<String, LibraryPackage> item : files.entrySet()) {
+                if (activeLibraryScan != this) return;
+                String key = item.getKey();
+                LibraryPackage file = item.getValue();
+                JSONArray cached = oldRows.get(key), seeded = seedRows.get(key);
+                String oldStamp = oldStamps == null ? "" : oldStamps.optString(key);
+                boolean sameFile = file.stamp.equals(oldStamp);
+                JSONArray rows = sameFile ? cached : null;
+                if ((previous == null || (sameFile && primaryChanged)) && seeded != null && libraryHasMetadata(seeded))
+                    rows = seeded;
+                boolean verified = rows != null;
+                if (rows == null) {
+                    try (Ipk ipk = file.reader.open()) {
+                        rows = new JSONArray();
+                        buildExtraEntries(ipk, file.path, null, rows);
+                        if (!libraryHasMetadata(rows)) throw new IOException("歌曲包缺少可读元数据");
+                        verified = true;
+                        if (cached == null && seeded == null) added += rows.length();
+                        else updated += rows.length();
+                    } catch (Exception failure) {
+                        skipped++;
+                        if (skipped == 1) Log.w(TAG, "Cannot index " + file.path, failure);
+                        rows = cached != null ? cached : seeded;
+                    }
+                }
+                if (rows != null) {
+                    if (verified) stamps.put(key, file.stamp);
+                    for (int i = 0; i < rows.length(); i++) {
+                        JSONObject row = rows.getJSONObject(i);
+                        if (dav == null && !file.path.toLowerCase(Locale.ROOT).endsWith(".dtv")) {
+                            row = new JSONObject(row.toString());
+                            for (String candidate : sidecarCandidates(file.path.substring(file.path.lastIndexOf('/') + 1),
+                                    row.optString("map"))) {
+                                String side = sidecars.get(candidate);
+                                if (side != null) { row.put("side", side); break; }
+                            }
+                        }
+                        results.put(row);
+                    }
+                }
+                done++;
+                if (done % 32 == 0) report(formatLine(tr("正在扫描歌曲文件 {0}/{1}"), done, files.size()), false);
+                if (firstScan && done == 16 && results.length() > 0) {
+                    JSONObject preview = new JSONObject().put("version", 1).put("songs", results);
+                    postLibraryRefs(makeRefs(preview));
+                    if(dav==null&&primaryReadable&&primary==null&&!wroteInitialIndex){
+                        preview.put("generatedBy",owner).put("count",results.length()).put("stamps",stamps);
+                        try { saveSharedIndex(preview,false);wroteInitialIndex=true; }
+                        catch(Exception failure){Log.w(TAG,"Initial shared index unavailable",failure);}
+                    }
+                }
+            }
+            int removed = 0;
+            Map<String, JSONArray> baseline = previous == null ? seedRows : oldRows;
+            for (Map.Entry<String, JSONArray> row : baseline.entrySet())
+                if (!files.containsKey(row.getKey())) removed += row.getValue().length();
+            if(!files.isEmpty()&&results.length()==0)throw new IOException("曲库中没有可读的歌曲元数据");
+            JSONObject index = new JSONObject().put("version", 1).put("count", results.length())
+                    .put("songs", results).put("stamps", stamps).put("generatedBy", owner).put("primaryStamp", primaryStamp);
+            if (primary != null && primary.has("bgm")) index.put("bgm", primary.optString("bgm"));
+            if (activeLibraryScan != this) return;
+            saveSnapshot(index);
+            boolean changed = added != 0 || updated != 0 || removed != 0;
+            boolean generatedIndex = primary != null && owner.equals(primary.optString("generatedBy"));
+            boolean sharedWriteFailed=false;
+            boolean sharedOutdated=generatedIndex&&(!stamps.toString().equals(primary.optString("stamps"))
+                    || !results.toString().equals(primary.optString("songs")));
+            if (dav == null && primaryReadable && (primary == null || sharedOutdated)) {
+                try { saveSharedIndex(index,generatedIndex||wroteInitialIndex); }
+                catch (Exception failure) {
+                    sharedWriteFailed=true;
+                    Log.w(TAG,"Shared index unavailable",failure);
+                }
+            }
+            if (previous == null || changed || !previous.optJSONArray("songs").toString().equals(results.toString())) postLibraryRefs(makeRefs(index));
+            String message = formatLine(tr("刷新完成 · 新增 {0} 首 · 更新 {1} 首 · 移除 {2} 首"), added, updated, removed);
+            if (skipped > 0) message += " · " + formatLine(tr("{0} 个文件未能读取"), skipped);
+            if(sharedWriteFailed)message+=" · "+tr("列表已缓存，无法写入曲库的 list 目录，请检查写入权限");
+            report(message, manual || (firstScan && skipped > 0) || sharedWriteFailed);
+        }
+
+        void postLibraryRefs(ArrayList<SongRef> refs) {
+            ui.post(() -> {
+                if (activeLibraryScan != this || isDestroyed()) return;
+                ArrayList<SongRef> before = allRefs;
+                allRefs = refs;
+                if (currentRefs == before && !inFavorites && !inSearch && !inList && !roomOnSongs) {
+                    currentRefs = refs;
+                    if (!atHome && !inPlaySession && songGridView != null && songGridView.isAttachedToWindow())
+                        showSongs(refs, label, false);
+                }
+                finishSongCount(refs.size());
+                if(atHome&&!homeHeroChosen)loadHeroArt(0);
+            });
+        }
+    }
+
+    private static String libraryPath(String path) {
+        return path.replace('\\', '/').toLowerCase(Locale.ROOT);
+    }
+
+    private static boolean scanLibrarySubdir(String name) {
+        String lower = name.toLowerCase(Locale.ROOT);
+        return !lower.startsWith(".") && !lower.equals("list") && !lower.equals("skin") && !lower.equals("covers");
+    }
+
+    private static Map<String, JSONArray> libraryRows(JSONObject index) {
+        Map<String, JSONArray> rows = new LinkedHashMap<>();
+        JSONArray songs = index == null ? null : index.optJSONArray("songs");
+        if (songs != null) for (int i = 0; i < songs.length(); i++) {
+            JSONObject song = songs.optJSONObject(i);
+            if (song == null || !isPackage(song.optString("path"))) continue;
+            String key = libraryPath(song.optString("path"));
+            JSONArray group = rows.get(key);
+            if (group == null) { group = new JSONArray(); rows.put(key, group); }
+            group.put(song);
+        }
+        return rows;
+    }
+
+    private static boolean libraryHasMetadata(JSONArray rows) {
+        if (rows.length() == 0) return false;
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject song = rows.optJSONObject(i);
+            if (song == null || song.optString("title").isEmpty() || song.optString("coach").isEmpty()) return false;
+        }
+        return true;
+    }
+
+    private static void writeLibraryJson(android.util.AtomicFile file, JSONObject index) throws IOException {
+        java.io.FileOutputStream out = file.startWrite();
+        try {
+            out.write(index.toString().getBytes(StandardCharsets.UTF_8));
+            file.finishWrite(out);
+        } catch (IOException e) {
+            file.failWrite(out);
+            throw e;
+        }
+    }
+
+    private void openLibrary(LibraryScan source, JSONObject primary, Runnable themeReady) {
+        JSONObject saved = source.readSnapshot();
+        ArrayList<SongRef> initial = source.makeRefs(saved == null ? primary : saved);
+        final long launchedAt = launchShownAt;
+        long delay = theme != null && theme.showLaunchCover
+                ? theme.launchDurationMs - (System.currentTimeMillis() - launchedAt) : 0;
+        ui.postDelayed(() -> {
+            if (isDestroyed() || launchShownAt != launchedAt) return;
+            activeLibraryScan = source;
+            source.startupPrimary = primary;
+            if (root == null) {
+                showSongs(initial, source.label, true);
+                if (startupHomePending) {
+                    startupHomePending = false;
+                    preferredHome();
+                }
+            } else {
+                source.postLibraryRefs(initial);
+            }
+            startupHomeShownEarly = false;
+            themeReady.run();
+            source.start(false, null);
+        }, Math.max(0, delay));
+    }
+
     private void connectLocal(String path) {
+        activeLibraryScan = null;
+        webdavCfg=null;
         atHome = false;
         bgmSmb = null; bgmUri = null; bgmFile = null;
         indexRootSmb = null;
@@ -9960,7 +12234,7 @@ public final class MainActivity extends Activity {
             saveLocalSource(fixed); // 把纠正后的根写回，下次启动直接用对的
             ui.post(() -> {
                 cachedCreds = new String[]{fixed, "", ""};
-                Toast.makeText(MainActivity.this, "已自动修正曲库目录：" + root.getAbsolutePath(), Toast.LENGTH_LONG).show();
+                Toast.makeText(MainActivity.this, tr("已自动修正曲库目录：") + root.getAbsolutePath(), Toast.LENGTH_LONG).show();
             });
         }
         localRoot = root;
@@ -9975,70 +12249,17 @@ public final class MainActivity extends Activity {
                 File tf = findLibFile(themeBgm);
                 if (tf != null) bgmFile = tf;
 
-                // 优先走启动索引
+                scheduleStartupHome();
                 JSONObject idx = readIndexFile();
-                if (idx != null) {
-                    loadVersionNamesFile();
-                    loadVersionsFromNet(); // ★0.1007 后台版本表优先
-                    ArrayList<SongRef> refs = refsFromIndex(idx, null, null, null, null, root);
-                    filterMissingFilesAsync(refs); // ★12-11：后台过滤，不阻塞启动页
-                    if (bgmFile == null) {
-                        String bgmRel = idx.optString("bgm", "");
-                        if (!bgmRel.isEmpty()) bgmFile = findLibFile(bgmRel);
-                    }
-                    final ArrayList<SongRef> frefs = refs; // 老列表：先用它秒开显示
-                    afterLaunch(() -> {
-                        showSongs(frefs, "本地文件夹（索引）", true); // 打开 APP 即按开关随机排序
-                        loadThemeGifAsync(null, null);
-                        // ★0.1007：歌单秒开后，后台异步扫描导入新 ipk，进度只更新右上角文字
-                        startExtraImportAsync(() -> syncExtraSongs(root, idx, frefs, new ExtraScanProgress() {
-                            public void onBegin(int total) { if (total > 0) updateSongCountProgress(0, total); }
-                            public void onImport(int cur, int total, String name) { updateSongCountProgress(cur, total); }
-                            public void onDone(int added) {
-                                finishSongCount(frefs.size());
-                                if (added > 0) refreshCurrentSongList(); // 导完用新列表刷新
-                            }
-                        }));
-                    });
-                    return;
+                loadVersionNamesFile();
+                loadVersionsFromNet();
+                if (bgmFile == null && idx != null) {
+                    String bgmRel = idx.optString("bgm");
+                    if (!bgmRel.isEmpty()) bgmFile = findLibFile(bgmRel);
                 }
-
-                // 无索引：递归收集歌曲包
-                final HashMap<String, File> byName = new HashMap<>();
-                final ArrayList<File> pkgs = new ArrayList<>();
-                collectLocalFiles(root, byName, pkgs, 0);
-                Collections.sort(pkgs, (a, b) -> String.CASE_INSENSITIVE_ORDER.compare(a.getName(), b.getName()));
-                if (bgmFile == null) {
-                    File bf = findLibFile("skin/bgm.mp3");
-                    if (bf != null) bgmFile = bf;
-                }
-                ArrayList<SongRef> refs = new ArrayList<>();
-                for (File pkg : pkgs) {
-                    String n = pkg.getName();
-                    if (!isPackage(n)) continue;
-                    boolean jdtv = n.toLowerCase(Locale.ROOT).endsWith(".jdtv");
-                    ArrayList<String> dirs = new ArrayList<>();
-                    try (Ipk probe = new Ipk(pkg)) { dirs.addAll(probe.songDirs()); }
-                    catch (Exception ignored) {}
-                    if (dirs.isEmpty()) dirs.add("");
-                    for (String dir : dirs) {
-                        String label = dirs.size() == 1 ? n : n + " · " + shortMap(dir);
-                        File side = null;
-                        if (!jdtv) {
-                            for (String cand : sidecarCandidates(n, dir)) {
-                                File hit = byName.get(cand);
-                                if (hit != null) { side = hit; Log.i(TAG, "SIDECAR HIT(FILE): " + n + " -> " + cand); break; }
-                            }
-                        }
-                        refs.add(new SongRef(label, pkg, side, dir.isEmpty() ? null : dir, jdtv));
-                    }
-                }
-                Collections.sort(refs, (a, b) -> String.CASE_INSENSITIVE_ORDER.compare(a.name, b.name));
-                final ArrayList<SongRef> frefs = refs;
-                afterLaunch(() -> {
-                    showSongs(frefs, "本地文件夹", true); // 打开 APP 即按开关随机排序
-                    loadThemeGifAsync(null, null);
-                });
+                if (bgmFile == null) bgmFile = findLibFile("skin/bgm.mp3");
+                openLibrary(new LibraryScan(root, null, null, null, "本地文件夹"), idx,
+                        () -> loadThemeGifAsync(null, null));
             } catch (Exception e) {
                 error("读取本地目录失败", e);
             }
@@ -10059,6 +12280,9 @@ public final class MainActivity extends Activity {
     }
 
     private void connect(String url, String user, String password, boolean auto) {
+        activeLibraryScan = null;
+        if(url!=null&&(url.startsWith("https://")||url.startsWith("http://"))){connectWebDav(url,user,password,auto);return;}
+        webdavCfg=null;
         if (url != null && url.startsWith("file://")) { connectLocal(url.substring(7)); return; }
         localRoot = null;
         bgmFile = null;
@@ -10068,7 +12292,7 @@ public final class MainActivity extends Activity {
         loadingScreen();
         work.execute(() -> {
             try {
-                CIFSContext ctx = SingletonContext.getInstance().withCredentials(new NtlmPasswordAuthenticator(null, user, password));
+                CIFSContext ctx = SmbDiscovery.context(user, password);
                 SmbFile dir = new SmbFile(url, ctx);
 
                 // 先加载当前主题（skin/<主题名>/skin.json + bg.gif），背景音乐取主题目录
@@ -10080,321 +12304,27 @@ public final class MainActivity extends Activity {
                     if (tf.exists()) bgmSmb = tf;
                 } catch (Exception ignored) {}
 
-                // 优先走启动索引：只读一个 JSON，不打开 1400 个 IPK
+                scheduleStartupHome();
+                indexRootSmb = dir;
                 JSONObject idx = readIndexSmb(dir, ctx);
-                if (idx != null) {
-                    indexRootSmb = dir;
-                    loadVersionNamesSmb(dir);
-                    loadVersionsFromNet(); // ★0.1007 后台版本表优先
-                    ArrayList<SongRef> refs = refsFromIndex(idx, dir, null, ctx, null);
-                    filterMissingFilesAsync(refs); // ★12-11：后台过滤，不阻塞启动页
-                    // 主题没有 bgm.mp3 时回退索引里带的 BGM 相对路径
-                    if (bgmSmb == null) {
-                        String bgmRel = idx.optString("bgm", "");
-                        if (!bgmRel.isEmpty()) {
-                            try { bgmSmb = new SmbFile(dir, bgmRel); } catch (Exception ignored) {}
-                        }
-                    }
-                    final ArrayList<SongRef> frefs = refs;
-                    afterLaunch(() -> {
-                        showSongs(frefs, url + "（索引）", true); // 打开 APP 即按开关随机排序
-                        loadThemeGifAsync(dir, null); // 列表出来后再解码背景 GIF
-                        // ★0.1007：歌单秒开后后台异步导入，进度只更新右上角
-                        startExtraImportAsync(() -> syncExtraSongsSmb(dir, ctx, idx, frefs, new ExtraScanProgress() {
-                            public void onBegin(int total) { if (total > 0) updateSongCountProgress(0, total); }
-                            public void onImport(int cur, int total, String name) { updateSongCountProgress(cur, total); }
-                            public void onDone(int added) {
-                                finishSongCount(frefs.size());
-                                if (added > 0) refreshCurrentSongList();
-                            }
-                        }));
-                    });
-                    return;
-                }
-
-                HashMap<String, SmbFile> byName = new HashMap<>();
-                ArrayList<SmbFile> pkgs = new ArrayList<>();
-                collectSmb(dir, byName, pkgs, 0);
-                Collections.sort(pkgs, (a, b) -> String.CASE_INSENSITIVE_ORDER.compare(a.getName(), b.getName()));
-                ArrayList<SongRef> refs = new ArrayList<>();
-                for (SmbFile f : pkgs) {
-                    String n = f.getName();
-                    if (!isPackage(n)) continue;
-                    boolean jdtv = n.toLowerCase(Locale.ROOT).endsWith(".jdtv");
-                    ArrayList<String> dirs = new ArrayList<>();
-                    try (Ipk probe = new Ipk(f)) { dirs.addAll(probe.songDirs()); }
-                    catch (Exception ignored) {}
-                    if (dirs.isEmpty()) dirs.add("");
-                    for (String mapDirName : dirs) {
-                        String label = dirs.size() == 1 ? n : n + " · " + shortMap(mapDirName);
-                        SmbFile sideFile = null;
-                        if (!jdtv) { // jdtv 内置 H.264，无需侧载
-                            for (String cand : sidecarCandidates(n, mapDirName)) {
-                                SmbFile hit = byName.get(cand);
-                                if (hit != null) { sideFile = hit; Log.i(TAG, "SIDECAR HIT: " + n + " -> " + cand); break; }
-                            }
-                        }
-                        refs.add(new SongRef(label, f, null, sideFile, null,
-                                mapDirName.isEmpty() ? null : mapDirName, jdtv));
+                loadVersionNamesSmb(dir);
+                loadVersionsFromNet();
+                if (bgmSmb == null && idx != null) {
+                    String bgmRel = idx.optString("bgm");
+                    if (!bgmRel.isEmpty()) {
+                        try { bgmSmb = new SmbFile(dir, bgmRel); } catch (Exception ignored) {}
                     }
                 }
-                afterLaunch(() -> {
-                    showSongs(refs, url, true); // 打开 APP 即按开关随机排序
-                    loadThemeGifAsync(dir, null);
-                });
+                openLibrary(new LibraryScan(null, dir, ctx, null, url), idx, () -> loadThemeGifAsync(dir, null));
             } catch (Exception e) { error("连接失败", e); }
         });
     }
 
 
-    // ===== 0.1007 导入 ZIP 皮肤：把皮肤文件夹打包的 zip 解压到曲库 skin/<name>/ =====
-    private void pickSkinZip() {
-        browseSkinZipRoots();
-    }
-
-    /** ★用户0.1007：像加曲库一样，用应用内嵌浏览器逐级找 zip（跨品牌电视通用，遥控器可操作）。 */
-    private void browseSkinZipRoots() {
-        screen("导入 ZIP 皮肤 · 选择存储设备");
-        status.setText("先选 zip 所在的存储设备（U盘显示为“USB 存储”），进去后逐级翻文件夹，找到 .zip 皮肤包点它即可导入。");
-        final ArrayList<File> roots = localRoots();
-        final BaseAdapter adapter = new BaseAdapter() {
-            public int getCount() { return roots.size(); }
-            public Object getItem(int pos) { return roots.get(pos); }
-            public long getItemId(int pos) { return pos; }
-            public View getView(int pos, View cv, ViewGroup par) {
-                File f = roots.get(pos);
-                LinearLayout row = new LinearLayout(MainActivity.this);
-                row.setOrientation(LinearLayout.VERTICAL);
-                row.setPadding(dp(14), dp(10), dp(14), dp(10));
-                row.setBackground(rowSelector());
-                row.addView(text(storageLabel(f), 19));
-                row.addView(text(f.getAbsolutePath(), 13));
-                return row;
-            }
-        };
-        Button back = button("返回");
-        root.addView(back);
-        back.setOnClickListener(v -> uiSettings());
-        ListView list = new ListView(this);
-        list.setAdapter(adapter);
-        list.setSelector(new ColorDrawable(Color.TRANSPARENT));
-        list.setFocusable(true);
-        list.setItemsCanFocus(false);
-        list.setOnItemClickListener((p, view, position, id) -> browseSkinZipDir(roots.get(position)));
-        root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
-        if (roots.isEmpty()) status.setText("没检测到可读的存储设备。请确认 U 盘插好。");
-        else list.requestFocus();
-    }
-
-    /** 逐级浏览目录：文件夹可进入，.zip/.jdtv 文件点一下直接导入。 */
-    private void browseSkinZipDir(final File dir) {
-        screen("导入 ZIP 皮肤 · 选择文件");
-        status.setText("当前：" + dir.getAbsolutePath() + "　（点文件夹进入，点 .zip 文件导入皮肤）");
-        final ArrayList<File> dirs = new ArrayList<>();
-        final ArrayList<File> zips = new ArrayList<>();
-        File[] all = dir.listFiles();
-        if (all != null) {
-            java.util.Arrays.sort(all, (a, b) -> String.CASE_INSENSITIVE_ORDER.compare(a.getName(), b.getName()));
-            for (File x : all) {
-                if (x.isDirectory() && !x.getName().startsWith(".")) dirs.add(x);
-                else if (x.isFile()) {
-                    String n = x.getName().toLowerCase(Locale.ROOT);
-                    if (n.endsWith(".zip") || n.endsWith(".jdtv")) zips.add(x);
-                }
-            }
-        }
-        final File parent = dir.getParentFile();
-        Button up = button(parent != null ? "返回上级目录 ▲" : "返回上级目录（已在根）");
-        Button toRoots = button("选择其他存储设备");
-        Button toSettings = button("返回");
-        LinearLayout nav = new LinearLayout(this);
-        nav.setOrientation(LinearLayout.HORIZONTAL);
-        nav.addView(up); nav.addView(toRoots); nav.addView(toSettings);
-        root.addView(nav);
-
-        final BaseAdapter adapter = new BaseAdapter() {
-            public int getCount() { return dirs.size() + zips.size(); }
-            public Object getItem(int pos) { return pos < dirs.size() ? dirs.get(pos) : zips.get(pos - dirs.size()); }
-            public long getItemId(int pos) { return pos; }
-            public View getView(int pos, View cv, ViewGroup par) {
-                boolean isDir = pos < dirs.size();
-                File x = (File) getItem(pos);
-                LinearLayout row = new LinearLayout(MainActivity.this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setPadding(dp(14), dp(10), dp(14), dp(10));
-                row.setBackground(rowSelector());
-                row.addView(text((isDir ? "[文件夹] " : "[压缩包] ") + x.getName(), 18));
-                return row;
-            }
-        };
-        ListView list = new ListView(this);
-        list.setAdapter(adapter);
-        list.setSelector(new ColorDrawable(Color.TRANSPARENT));
-        list.setFocusable(true);
-        list.setItemsCanFocus(false);
-        list.setOnItemClickListener((pw, view, position, id) -> {
-            if (position < dirs.size()) browseSkinZipDir(dirs.get(position));
-            else importSkinZipFile(zips.get(position - dirs.size()));
-        });
-        root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
-        up.setEnabled(parent != null);
-        up.setOnClickListener(v -> { if (parent != null) browseSkinZipDir(parent); });
-        toRoots.setOnClickListener(v -> browseSkinZipRoots());
-        toSettings.setOnClickListener(v -> uiSettings());
-        if (adapter.getCount() == 0) status.setText("此目录没有文件夹或 .zip 文件，请返回上级或换存储设备。");
-        else list.requestFocus();
-    }
-
-    /** 从本地 File 读 zip 字节并解压到曲库 skin/<name>/（写入仍走 writeSkinFile，读写源解耦）。 */
-    private void importSkinZipFile(final File zipFile) {
-        status.setText("正在读取皮肤压缩包…");
-        work.execute(() -> {
-            byte[] zipBytes;
-            try {
-                java.io.FileInputStream fis = new java.io.FileInputStream(zipFile);
-                try { zipBytes = readAll(fis, 60_000_000); } finally { fis.close(); }
-            } catch (Exception e) {
-                ui.post(() -> status.setText("读取失败：" + e.getMessage()));
-                return;
-            }
-            if (zipBytes == null || zipBytes.length == 0) {
-                ui.post(() -> status.setText("压缩包为空或过大")); return;
-            }
-            String fileName = zipFile.getName();
-            String rootName = fileName.toLowerCase(Locale.ROOT).endsWith(".zip")
-                    ? fileName.substring(0, fileName.length() - 4)
-                    : (fileName.toLowerCase(Locale.ROOT).endsWith(".jdtv")
-                        ? fileName.substring(0, fileName.length() - 5) : fileName);
-            rootName = rootName.replaceAll("[^A-Za-z0-9_\u4e00-\u9fa5-]", "_");
-            if (rootName.isEmpty()) rootName = "skinzip";
-            final String skinName = rootName;
-            final int[] written = {0};
-            try {
-                java.util.zip.ZipInputStream zis = new java.util.zip.ZipInputStream(
-                        new java.io.ByteArrayInputStream(zipBytes));
-                java.util.zip.ZipEntry ze;
-                while ((ze = zis.getNextEntry()) != null) {
-                    if (ze.isDirectory()) { zis.closeEntry(); continue; }
-                    String en = ze.getName().replace('\\', '/');
-                    String rel = en.contains("/") ? en.substring(en.lastIndexOf('/') + 1) : en;
-                    if (rel.isEmpty() || rel.equals(".")) { zis.closeEntry(); continue; }
-                    rel = rel.replaceAll("[^A-Za-z0-9_.\u4e00-\u9fa5-]", "_");
-                    byte[] data = readAll(zis, 40_000_000);
-                    writeSkinFile(skinName, rel, data);
-                    written[0]++;
-                    zis.closeEntry();
-                }
-                zis.close();
-            } catch (Exception e) {
-                ui.post(() -> status.setText("解压失败：" + e.getMessage())); return;
-            }
-            ui.post(() -> {
-                Toast.makeText(this, "皮肤导入完成：" + skinName + "（" + written[0] + " 个文件），正在重载…", Toast.LENGTH_LONG).show();
-                recreate();
-            });
-        });
-    }
-
-    /** 读取 zip 到内存→解压到曲库 skin/<name>/；只支持本地/SAF 源，SMB 源提示用管理工具导入。 */
-    private void importSkinZip(Uri uri) {
-        status.setText("正在读取皮肤压缩包…");
-        work.execute(() -> {
-            byte[] zipBytes = null;
-            String fileName = "skin.zip";
-            try {
-                Cursor c = getContentResolver().query(uri, null, null, null, null);
-                if (c != null) {
-                    try { if (c.moveToNext()) {
-                        int ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
-                        if (ni >= 0 && c.getString(ni) != null) fileName = c.getString(ni);
-                    } } finally { c.close(); }
-                }
-                java.io.InputStream is = getContentResolver().openInputStream(uri);
-                try { zipBytes = readAll(is, 60_000_000); } finally { if (is != null) is.close(); }
-            } catch (Exception e) {
-                ui.post(() -> status.setText("读取失败：" + e.getMessage()));
-                return;
-            }
-            if (zipBytes == null || zipBytes.length == 0) {
-                ui.post(() -> status.setText("压缩包为空或过大")); return;
-            }
-            // 根名：zip 文件名去掉 .zip，经过安全清洗
-            String rootName = fileName.toLowerCase(Locale.ROOT).endsWith(".zip")
-                    ? fileName.substring(0, fileName.length() - 4) : fileName;
-            rootName = rootName.replaceAll("[^A-Za-z0-9_\\u4e00-\\u9fa5-]", "_");
-            if (rootName.isEmpty()) rootName = "skinzip";
-            final String skinName = rootName;
-            final int[] written = {0};
-            try {
-                java.util.zip.ZipInputStream zis = new java.util.zip.ZipInputStream(
-                        new java.io.ByteArrayInputStream(zipBytes));
-                java.util.zip.ZipEntry ze;
-                while ((ze = zis.getNextEntry()) != null) {
-                    if (ze.isDirectory()) { zis.closeEntry(); continue; }
-                    String en = ze.getName().replace('\\', '/');
-                    // 去掉 zip 内可能的顶层文件夹，保证 skin.json 直接落在 skin/<name>/ 下
-                    String rel = en.contains("/") ? en.substring(en.lastIndexOf('/') + 1) : en;
-                    if (rel.isEmpty() || rel.equals(".")) { zis.closeEntry(); continue; }
-                    rel = rel.replaceAll("[^A-Za-z0-9_.\\u4e00-\\u9fa5-]", "_");
-                    byte[] data = readAll(zis, 40_000_000);
-                    writeSkinFile(skinName, rel, data);
-                    written[0]++;
-                    zis.closeEntry();
-                }
-                zis.close();
-            } catch (Exception e) {
-                ui.post(() -> status.setText("解压失败：" + e.getMessage())); return;
-            }
-            ui.post(() -> {
-                Toast.makeText(this, "皮肤导入完成：" + skinName + "（" + written[0] + " 个文件），正在重载…", Toast.LENGTH_LONG).show();
-                recreate();
-            });
-        });
-    }
-
-    /** 把一个皮肤文件写进当前曲库的 skin/<name>/<rel>。本地 File / SAF 源可用；SMB 抛异常提示。 */
-    private void writeSkinFile(String name, String rel, byte[] data) throws Exception {
-        if (localRoot != null) {
-            File dir = new File(localRoot, "skin/" + name);
-            if (!dir.isDirectory()) dir.mkdirs();
-            java.io.FileOutputStream fo = new java.io.FileOutputStream(new File(dir, rel));
-            try { fo.write(data); } finally { fo.close(); }
-            return;
-        }
-        if (themeTreeUri != null) {
-            // SAF：在 skin 树里找/建 name 目录，再建文件
-            Uri skinUri = findLocalUri(themeTreeUri, "skin");
-            if (skinUri == null) throw new Exception("找不到 skin 目录");
-            Uri nameUri = ensureDoc(skinUri, name, true);
-            Uri fileUri = ensureDoc(nameUri, rel, false);
-            java.io.OutputStream os = getContentResolver().openOutputStream(fileUri);
-            try { os.write(data); } finally { if (os != null) os.close(); }
-            return;
-        }
-        throw new Exception("当前曲库来源不支持写入皮肤，请用本地文件夹/移动存储源后再导入");
-    }
-
-    /** SAF：在父目录下找同名子项，存在返回，不存在按目录/文件创建。 */
-    private Uri ensureDoc(Uri parent, String displayName, boolean dir) throws Exception {
-        String id = DocumentsContract.getDocumentId(parent);
-        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(themeTreeUri, id);
-        try (Cursor c = getContentResolver().query(children,
-                new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                        DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null)) {
-            if (c != null) while (c.moveToNext()) {
-                if (displayName.equals(c.getString(1)))
-                    return DocumentsContract.buildDocumentUriUsingTree(themeTreeUri, c.getString(0));
-            }
-        }
-        String mime = dir ? DocumentsContract.Document.MIME_TYPE_DIR : "application/octet-stream";
-        return DocumentsContract.createDocument(getContentResolver(), parent, mime, displayName);
-    }
-
     @Override protected void onActivityResult(int req, int result, Intent data) {
         super.onActivityResult(req, result, data);
-        if (req == PICK_SKIN_ZIP) {
-            if (result == RESULT_OK && data != null && data.getData() != null)
-                importSkinZip(data.getData());
+        if (req == REQ_PHONE_HOME) {
+            routePhoneHomeAction(result, data);
             return;
         }
         if (req != PICK_FOLDER || result != RESULT_OK || data == null) return;
@@ -10436,6 +12366,7 @@ public final class MainActivity extends Activity {
     }
 
     private void listLocal(Uri tree) {
+        activeLibraryScan = null;
         atHome = false;
         bgmSmb = null; bgmUri = null;
         loadingScreen();
@@ -10509,7 +12440,7 @@ public final class MainActivity extends Activity {
     // ============ 列表页背景音乐（skin/bgm.mp3）============
     /** 确保背景音乐在播：已在播则不动（切页面不从头播），否则启动循环播放。 */
     private void ensureBgm() {
-        if (!bgmOn()) return;
+        if (castCalibration != null || !bgmOn()) return;
         if (bgmPlayer != null) {
             // 播放页暂停时保持 30% 音量，别被通用逻辑拉回 100%。
             if (bgmPlayingOnPause) {
@@ -10517,8 +12448,8 @@ public final class MainActivity extends Activity {
                 return;
             }
             // 点歌准备/播放期间绝不能在这里恢复 BGM（onResume 等路径会调用本方法）。
-            if (songLoading || active) return;
-            if (bgmPausedByPlayback) resumeBgm(); // 从播放返回：淡入恢复
+            if (songLoading || active || bgmDuckedByPreview) return;
+            if (bgmPausedByPlayback || bgmCurVol < 0.99f) resumeBgm(); // 从播放返回：淡入恢复
             else { try { if (!bgmPlayer.isPlaying()) bgmPlayer.start(); } catch (Exception ignored) {} }
             return;
         }
@@ -10597,7 +12528,7 @@ public final class MainActivity extends Activity {
                         bgmCurVol = 0.3f;
                         try { handle.setVolume(0.3f); handle.start(); } catch (Exception ignored) {}
                         Log.i(TAG, "BGM ready at 30% while playback paused");
-                    } else if (bgmPausedByPlayback) {
+                    } else if (bgmPausedByPlayback || bgmDuckedByPreview) {
                         bgmCurVol = 0f;
                         try { handle.setVolume(0f); } catch (Exception ignored) {}
                         Log.i(TAG, "BGM ready but suppressed for playback");
@@ -10694,7 +12625,8 @@ public final class MainActivity extends Activity {
     }
 
     private void resumeBgm() {
-        if (bgmPlayer != null && bgmOn() && bgmPausedByPlayback) {
+        if (bgmDuckedByPreview) return;
+        if (bgmPlayer != null && bgmOn() && (bgmPausedByPlayback || bgmCurVol < 0.99f)) {
             bgmPausedByPlayback = false;
             fadeBgm(1f, 900, false); // 返回列表：淡入背景音乐
         } else if (bgmPlayer != null && bgmOn()) {
@@ -11151,6 +13083,11 @@ public final class MainActivity extends Activity {
     }
 
     private static final class HeroCoverStripView extends View {
+        private static void drawOutlined(Canvas canvas,String value,float x,float y,Paint paint){
+            int color=paint.getColor();float width=paint.getStrokeWidth();Paint.Style style=paint.getStyle();
+            paint.setColor(0x80000000);paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(Math.max(2,paint.getTextSize()*.17f));canvas.drawText(value,x,y,paint);
+            paint.setColor(color);paint.setStyle(style);paint.setStrokeWidth(width);canvas.drawText(value,x,y,paint);
+        }
         private final ArrayList<Bitmap> covers = new ArrayList<>();
         private final ArrayList<String[]> records = new ArrayList<>(); // 每条封面叠一条记录：{第一行, 第二行}
         private final Paint bitmapPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
@@ -11168,12 +13105,9 @@ public final class MainActivity extends Activity {
         private final android.graphics.RectF rect = new android.graphics.RectF();
         private final android.graphics.RectF imgDst = new android.graphics.RectF();
         private final android.graphics.Rect src = new android.graphics.Rect();
-        // ★用户定稿(12-05 23:40)：半环两行。row=0 上排(人物背后/左对齐/最旧在左)；row=1 下排(人物前方/右对齐/最新在左)
-        private final int row;
 
-        HeroCoverStripView(android.content.Context c, int cardColor, int textColor, int mutedColor, int rowIdx) {
+        HeroCoverStripView(android.content.Context c, int cardColor, int textColor, int mutedColor) {
             super(c);
-            row = rowIdx;
             // 配色走主题：与歌曲列表卡片一致（cCard 底 + readableOn 自动选文字色）
             cardPaint.setColor(cardColor);
             line1Paint.setColor(textColor);
@@ -11204,18 +13138,7 @@ public final class MainActivity extends Activity {
             if (covers.isEmpty()) return;
             int w = getWidth(), h = getHeight();
             if (w <= 0 || h <= 0) return;
-            // ★用户定稿(12-05 23:40) 半环两行：数据 records[0]=最新 … [9]=最旧。
-            //   下排(row1,人物前方,右对齐): 新5首, 左→右=[0,1,2,3,4]，最新在最左。
-            //   上排(row0,人物背后,左对齐): 旧5首, 左→右=[9,8,7,6,5]，最旧在最左。
-            //   两行右端 [4]↔[5] 相接成 U 形半环；新纪录进来整体后移、顶掉最旧。
-            int total = Math.min(covers.size(), 10);
-            // ★半环固定网格(12-05 23:47用户定稿)：上排(人物背后/左对齐)=较旧的，下排(人物前方/右对齐)=最新的。
-            //   例6条：上排5个[5][4][3][2][1](最旧在最左col0)，下排1个最新[0]靠右col4。
-            //   例10条：上排col0..4=[9][8][7][6][5]，下排col0..4=[0][1][2][3][4]，头尾[9]↔[0]同列上下相接。
-            //   两行共用5槽网格 → 垂直列对齐；每首占一格、槽内居中 → 平均分配。
-            int downCount = Math.min(5, Math.max(1, total - 5)); // 下排(最新)条数：6→1, 10→5
-            int upCount = Math.min(5, total - downCount);        // 上排(较旧)条数：6→5, 10→5
-            if ((row == 1 && downCount <= 0) || (row == 0 && upCount <= 0)) return;
+            int downCount=Math.min(5,covers.size());
             float cardH = h * 0.185f;               // 两行各自高度
             // ★统一间距(12-06)：左/右/行间三处间隔相同，左右严格对称。
             float margin = w * 0.035f;              // 基准边距：网格左右各留 margin
@@ -11224,11 +13147,9 @@ public final class MainActivity extends Activity {
             float slot = avail / 5f;                // 5 等分固定槽位，每首歌占一格
             float cardW = slot * 0.92f;
             float cardInset = (slot - cardW) * 0.5f; // 卡片在槽内居中
-            float gap = slot - cardW;                // 行间距＝卡片之间的水平距离（用户定稿12-06）
-            // 垂直：下排贴底，上排与下排之间留 gap（旧版两排紧贴无间隔）
             float lowerBottom = h * 0.97f;
             float lowerTop = lowerBottom - cardH;
-            float bottom = (row == 1) ? lowerBottom : (lowerTop - gap);
+            float bottom=lowerBottom;
             float top = bottom - cardH;
             float ts = cardH * 0.15f;
             line1Paint.setTextSize(ts);
@@ -11236,18 +13157,8 @@ public final class MainActivity extends Activity {
             unitPaint.setTextSize(ts * 0.58f); // bpm/千卡：比数值小一号
             float pad = ts * 0.7f;
             float imgH = cardH * 0.46f;
-            int rowCount = (row == 1) ? downCount : upCount;
-            for (int j = 0; j < rowCount; j++) {
-                // 下排：数据[0..downCount-1]，最新[0]在col(downCount-1)即最右；不足5首时整体靠右
-                // 上排：数据[downCount..downCount+upCount-1]，最旧(末条)在col0，向右递减
-                int i, col;
-                if (row == 1) {
-                    i = j;
-                    col = (5 - downCount) + j;      // 靠右：下排条数少时从右侧格开始
-                } else {
-                    i = downCount + j;
-                    col = upCount - 1 - j;          // 左对齐最旧在col0，序号越大(越旧)列越靠左
-                }
+            for(int j=0;j<downCount;j++){
+                int i=j,col=5-downCount+j;
                 float left = leftX + col * slot + cardInset;
                 if (left > w) break;               // 出屏不再画
                 // 卡片底（圆角，主题色）
@@ -11273,7 +13184,7 @@ public final class MainActivity extends Activity {
                         starPaint.setFakeBoldText(false);
                         starPaint.setStyle(Paint.Style.STROKE);
                         starPaint.setStrokeWidth(dSize * 0.45f);
-                        starPaint.setColor(0xCC000000);
+                        starPaint.setColor(0x80000000);
                         float dx = imgDst.left + pad * 0.4f, dy = imgDst.top + pad * 0.4f + dSize;
                         cv.drawText(rr[2], dx, dy, starPaint);
                         starPaint.setStyle(Paint.Style.FILL);
@@ -11329,7 +13240,7 @@ public final class MainActivity extends Activity {
                         boolean hasHr = !s2.isEmpty() && !"—".equals(s2); // 无心率显示"—"
                         // 第一行：歌曲名，占满整行
                         line1Paint.setTextAlign(Paint.Align.LEFT);
-                        cv.drawText(android.text.TextUtils.ellipsize(s1, line1Paint,
+                        drawOutlined(cv,android.text.TextUtils.ellipsize(s1, line1Paint,
                                 maxW, android.text.TextUtils.TruncateAt.END).toString(),
                                 left + pad, ty, line1Paint);
                         // 第二行：左侧红心+心率+小字bpm（有才画、左对齐）
@@ -11341,21 +13252,21 @@ public final class MainActivity extends Activity {
                             unitPaint.setTextAlign(Paint.Align.LEFT);
                             drawHeartIcon(cv, x2 + hrIcon * 0.5f, row2Y - ts * 0.38f, hrIcon * 0.5f);
                             float hrX = x2 + hrIcon + hrGap;
-                            cv.drawText(s2, hrX, row2Y, line1Paint);
-                            cv.drawText("bpm", hrX + line1Paint.measureText(s2) + ts * 0.12f, row2Y, unitPaint);
+                            drawOutlined(cv,s2, hrX, row2Y, line1Paint);
+                            drawOutlined(cv,"bpm", hrX + line1Paint.measureText(s2) + ts * 0.12f, row2Y, unitPaint);
                         }
                         // 第二行右侧：火焰图标 + 千卡数值 + 小字"千卡"，整组右对齐。
                         String kcal = rr.length > 3 && rr[3] != null ? rr[3] : "";
                         float fireIcon = ts * 0.82f, fireGap = ts * 0.18f, unitGap = ts * 0.12f;
                         line2Paint.setTextAlign(Paint.Align.LEFT);
                         unitPaint.setTextAlign(Paint.Align.LEFT);
-                        float wKcal = line2Paint.measureText(kcal), wUnit = unitPaint.measureText("千卡");
+                        float wKcal = line2Paint.measureText(kcal), wUnit = unitPaint.measureText(viewText(this,"千卡"));
                         float groupW = fireIcon + fireGap + wKcal + unitGap + wUnit;
                         float rx = left + cardW - pad - groupW;
                         drawFireIcon(cv, rx + fireIcon * 0.5f, row2Y - ts * 0.36f, fireIcon * 0.5f);
                         rx += fireIcon + fireGap;
-                        cv.drawText(kcal, rx, row2Y, line2Paint);
-                        cv.drawText("千卡", rx + wKcal + unitGap, row2Y, unitPaint);
+                        drawOutlined(cv,kcal, rx, row2Y, line2Paint);
+                        drawOutlined(cv,viewText(this,"千卡"), rx + wKcal + unitGap, row2Y, unitPaint);
                         line1Paint.setTextAlign(Paint.Align.LEFT);
                     }
                 }
@@ -11547,7 +13458,7 @@ public final class MainActivity extends Activity {
                 lx += dpStatic(getContext(), 74);
             }
             drawLine(c, p, lx, dpStatic(getContext(), 13), lx + dpStatic(getContext(), 16), dpStatic(getContext(), 13), lineKcal, 3f);
-            p.setColor(textColor); c.drawText("千卡", lx + dpStatic(getContext(), 20), dpStatic(getContext(), 17), p);
+            p.setColor(textColor); c.drawText(viewText(this,"千卡"), lx + dpStatic(getContext(), 20), dpStatic(getContext(), 17), p);
             if (!hasHr && (kcal == null || kcal.length == 0)) {
                 p.setColor(mutedColor); p.setTextSize(dpStatic(getContext(), 13));
                 p.setTextAlign(Paint.Align.CENTER);
@@ -11731,7 +13642,7 @@ public final class MainActivity extends Activity {
                 c2.set(java.util.Calendar.DAY_OF_MONTH, d);
                 String ymd = ymdSdf.format(c2.getTime());
                 if (dayMap.containsKey(ymd)) workoutCalendarDayScreen(ymd, dayMap.get(ymd));
-                else Toast.makeText(this, "当日无运动记录", Toast.LENGTH_SHORT).show();
+                else Toast.makeText(this, tr("当日无运动记录"), Toast.LENGTH_SHORT).show();
             } catch (Exception ignored) {}
         });
         root.addView(grid, new LinearLayout.LayoutParams(-1, 0, 1f));
@@ -11778,7 +13689,7 @@ public final class MainActivity extends Activity {
                 if (song.length() > 12) song = song.substring(0, 12) + "…";
                 String line = sdf.format(new java.util.Date(o.optLong("ts")))
                         + "  " + o.optString("player", "") + "  " + workoutDurationText(o.optLong("durMs"))
-                        + "  " + o.optInt("kcal") + " 千卡  " + o.optInt("score") + " 分"
+                        + "  " + o.optInt("kcal") +  " "+tr("千卡")+"  " + o.optInt("score") + " 分"
                         + (o.optInt("avgHr", 0) > 0 ? "  心率" + o.optInt("avgHr") : "")
                         + (song.isEmpty() ? "" : "  " + song);
                 TextView row = text(line, 13); row.setTextColor(theme.cMuted);
@@ -11795,8 +13706,27 @@ public final class MainActivity extends Activity {
 
     /** 运动记录首页（导航 idx 0，启动默认页）：整幅游戏背景铺底+右下悬浮领舞者(跳动)，
      *  运动统计内容浮在背景之上、占满宽度可延伸到右侧。心率由手机控制器经 8898 桥透传。 */
+    private void outlineHomeText(View view){
+        if(view instanceof TextView){
+            TextView text=(TextView)view;
+            text.setShadowLayer(dp(2),0,0,0x80000000);
+        }
+        if(view instanceof ViewGroup){
+            ViewGroup group=(ViewGroup)view;
+            for(int i=0;i<group.getChildCount();i++)outlineHomeText(group.getChildAt(i));
+        }
+    }
     private void workoutHomeScreen() {
+        if (phoneNeedsExternalDisplay() && castRestoreDisplayId < 0) {
+            preferredHome();
+            return;
+        }
+        if (castPresentation != null && castSettingsOpen) {
+            homeReturnNavIdx = 0;
+            showCastCenter();
+        }
         stopPlayback();
+        ensureBgm();
         atHome = true;
         inWorkoutSub = false; // 首页是顶级页，返回键走通用逻辑（去歌曲列表/退出）
         // ★用户定稿(12-06)：运动记录精确到人，启动默认落在最近一次有记录的玩家；不再有「全部」合计。
@@ -11806,6 +13736,16 @@ public final class MainActivity extends Activity {
         // 否则方向键在左侧导航树上找不到内容区落点，只有系统返回键有反应。
         pendingNavFocus = -1;
         root = new LinearLayout(this);
+        if (castRestoreDisplayId >= 0) {
+            int restoreId = castRestoreDisplayId;
+            castRestoreDisplayId = -1;
+            ui.post(() -> {
+                android.view.Display candidate = availableCastDisplay();
+                if (candidate != null && candidate.getDisplayId() == restoreId && castSettingsAvailable())
+                    startIndependentCast();
+                if (phoneNeedsExternalDisplay()) preferredHome();
+            });
+        }
         root.setTag("workoutHome"); // onBackPressed 识别：首页按返回只把光标移到左栏「首页」，不切到歌曲页
         root.setOrientation(LinearLayout.HORIZONTAL);
         root.setBackgroundColor(theme.cBg);
@@ -11830,19 +13770,16 @@ public final class MainActivity extends Activity {
         sv.setBackgroundColor(Color.TRANSPARENT); // 透出底层游戏背景
         // ★用户定稿(12-06)：标题/玩家标签/统计文字整体下移，贴到下方记录卡带上方，
         // 与两排卡之间的间隔(gap≈12.8dp)保持一致；上方空出的空间留给后续要嵌入的新功能。
-        // 做法：内容区填满舞台，顶部弹性 spacer 吸收剩余高度、底部固定 spacer≈记录卡带占高，
-        // 于是无论统计文字是 3 行还是 5 行，文字底边恒定停在卡带上排顶之上 12.8dp。
         sv.addView(contentArea, new LinearLayout.LayoutParams(-1, -1));
 
         // ===== 顶部三卡片通栏（玩家榜/歌曲榜/在线PK）=====
-        // 占屏幕顶部约 24% 高度；卡片下面留弹性 spacer 吸收剩余，让标题行贴记录卡带上方。
         View rankCards = buildRankCardsRow();
         // ★用户定稿(12-07)：三卡片高度与左上 logo 一致=dp(80)；每卡同时显示2行、向上循环滚动，
         // 榜单前10条依次滚过（只透出2行，不撑高整行）。下方文字位置由独立 spacer 控制，不受影响。
         int rankCardsH = dp(80);
         contentArea.addView(rankCards, new LinearLayout.LayoutParams(-1, rankCardsH) {{ bottomMargin = dp(6); }});
         View homeTopSpacer = new View(this);
-        contentArea.addView(homeTopSpacer, new LinearLayout.LayoutParams(-1, 0, 1f));
+        contentArea.addView(homeTopSpacer,new LinearLayout.LayoutParams(-1,dp(20)));
 
         // ★标题行：左=「<昵称>的运动记录」，右=实时心率（无背景红心+心率数字）。
         // 整行宽度与统计文字共用同一条右对齐线（第4张记录卡左边缘，见下方 onGlobalLayout），
@@ -11856,34 +13793,50 @@ public final class MainActivity extends Activity {
         homeTitle.setTypeface(null, android.graphics.Typeface.BOLD);
         homeTitle.setFocusable(true);
         titleRow.addView(homeTitle, new LinearLayout.LayoutParams(-2, -2));
-        // ===== 畅快连配对码：紧挨「运动记录」标题右侧，与标题同一行 =====
-        ensureWebRelay(); // 首页即启动云中继（生成配对码）
-        homeRelayCodeView = text("畅快连：------", 24);
-        // ★字号/字重与左侧标题完全一致（直接取 homeTitle 的实际像素字号）
-        homeRelayCodeView.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, homeTitle.getTextSize());
-        homeRelayCodeView.setTypeface(null, android.graphics.Typeface.BOLD);
-        int relayColor = readableOn(themeBgWithMask());
-        homeRelayCodeView.setTextColor(relayColor);
-        homeRelayCodeView.setGravity(Gravity.CENTER_VERTICAL);
-        homeRelayCodeView.setCompoundDrawables(phoneIconDrawable(relayColor, dp(24)), null, null, null);
-        homeRelayCodeView.setCompoundDrawablePadding(dp(8));
-        homeRelayCodeView.setFocusable(false); // 不抢首页定稿焦点，触摸可点进连接页
-        homeRelayCodeView.setVisibility(View.GONE); // 无网络/未连中继时隐藏（不占行内空间）
-        homeRelayCodeView.setOnClickListener(v -> webMotionScanScreen());
-        titleRow.addView(homeRelayCodeView, new LinearLayout.LayoutParams(-2, -2) {{ leftMargin = dp(16); }});
+        ensureWebRelay();
+        final RelayLabel codeLabel=new RelayLabel();
+        homeRelayCodeView=codeLabel;
+        codeLabel.setOnClickListener(v->{if(Online.ready()){relayFromHome=true;onlineMenu();}});
+        codeLabel.setFocusable(false);
+        int relayColor=readableOn(themeBgWithMask());
+        LinearLayout relayRow=new LinearLayout(this);
+        relayRow.setGravity(Gravity.CENTER_VERTICAL);relayRow.setBaselineAligned(false);
+
+        TextView ticker=text("",17);
+        ticker.setTextColor(relayColor);ticker.setSingleLine(true);
+        relayRow.addView(ticker,new LinearLayout.LayoutParams(0,-2,1f){{leftMargin=dp(8);}});
+        contentArea.addView(relayRow,new LinearLayout.LayoutParams(-1,dp(36)));
+        FrameLayout introArea=new FrameLayout(this);introArea.setPadding(dp(8),0,0,0);
+        TextView intro=text("",14);intro.setTextColor(relayColor);intro.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView pic=new ImageView(this);pic.setScaleType(ImageView.ScaleType.FIT_START);
+        introArea.addView(intro,new FrameLayout.LayoutParams(-1,-1));
+        introArea.addView(pic,new FrameLayout.LayoutParams(-1,-1));
+        contentArea.addView(introArea,new LinearLayout.LayoutParams(-1,0,1f));
+        final View navHome=navButtons[0];
+        relayRow.addOnLayoutChangeListener((view,x,y,right,bottom,ox,oy,or,ob)->{
+            if(navHome==null||navHome.getHeight()==0)return;
+            int[] a=new int[2],z=new int[2];
+            navHome.getLocationOnScreen(a);view.getLocationOnScreen(z);
+            int delta=a[1]+navHome.getHeight()/2-z[1]-view.getHeight()/2;
+            ViewGroup.LayoutParams space=homeTopSpacer.getLayoutParams();
+            int desired=Math.max(0,space.height+delta);
+            if(Math.abs(desired-space.height)>1){space.height=desired;homeTopSpacer.setLayoutParams(space);}
+        });
+        homeFeed.bind(ticker,intro,pic);
+        loadUnknownVersionLogo();
         View titleSpacer = new View(this);
         titleRow.addView(titleSpacer, new LinearLayout.LayoutParams(0, 1, 1f));
         homeHeartView = new HeartRateView(this, homeTitle.getCurrentTextColor());
         homeHeartView.setVisibility(liveHeartRate > 0 ? View.VISIBLE : View.GONE);
         if (liveHeartRate > 0) homeHeartView.setRate(liveHeartRate);
         titleRow.addView(homeHeartView, new LinearLayout.LayoutParams(-2, -2));
-        contentArea.addView(titleRow, new LinearLayout.LayoutParams(-1, -2) {{ bottomMargin = dp(8); }});
-        updateRelayCodeViews();
+        contentArea.addView(titleRow, new LinearLayout.LayoutParams(-1, -2) {{ leftMargin=dp(8); bottomMargin = dp(8); }});
+
 
         // 切卡标签行：只列玩家档案（用户定稿12-06：运动记录精确到人，去掉「全部」），一行铺开不换行。
         // ★用自定义 FlowLayout 而非 HorizontalScrollView：后者吞方向键导致遥控器焦点进不了标签。
         FlowLayout cardTabs = new FlowLayout(this);
-        contentArea.addView(cardTabs, new LinearLayout.LayoutParams(-1, -2) {{ bottomMargin = dp(6); }});
+        contentArea.addView(cardTabs, new LinearLayout.LayoutParams(-1, -2) {{ leftMargin=dp(8); bottomMargin = dp(6); }});
         java.util.ArrayList<String> tabIds = new java.util.ArrayList<>();
         for (PlayerCard pc : playerCards) tabIds.add(pc.id);
         TextView focusTab = null;
@@ -11982,57 +13935,37 @@ public final class MainActivity extends Activity {
         // 演示模式用虚拟记录统计，关掉就是真实数据（播放运动HUD仍走真实 workoutStats）
         org.json.JSONArray homeHist = homeWorkoutHistory();
         long[] s = workoutStatsHome(homeHist);
-        String info = homeStatLine("今日", s[0], s[1], s[2]) + "\n"
-                + homeYesterdayLine(s[4], s[5]) + "\n"
-                + "本周燃脂" + s[8] + "千卡，本月燃脂" + s[11] + "千卡，累计燃脂" + s[14] + "千卡。";
+        String info=formatStats(s);
         // ★用户12-07：四行运动信息略微缩小(16sp→15sp)，文字之间更宽松但仍全部显示。
         status = text(info, 15);
         status.setTextColor(readableOn(themeBgWithMask()));
         // ★用户定稿(12-07)：统计文字固定预留5行高度（现4行，留1行余量），字号缩小后仍留足空间。
-        status.setMinHeight(dp(108));
-        status.setGravity(Gravity.TOP);
-        contentArea.addView(status, new LinearLayout.LayoutParams(-1, -2) {{ bottomMargin = dp(6); }});
+        status.setMaxLines(3);
+        status.setGravity(Gravity.BOTTOM);
+        final TextView statsView=status;
+        statsView.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
+            if(r<=l)return;
+            float size=dp(15);
+            Paint measure=new Paint(statsView.getPaint());measure.setTextSize(size);
+            for(String line:statsView.getText().toString().split("\\n"))size=Math.min(size,dp(15)*(r-l-4)/Math.max(1,measure.measureText(line)));
+            if(size>0&&Math.abs(statsView.getTextSize()-size)>.2f)statsView.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,size);
+        });
+        contentArea.addView(status, new LinearLayout.LayoutParams(-1, -2) {{ leftMargin=dp(8); bottomMargin = dp(6); }});
         // ★底部固定 spacer：把统计文字整块顶到记录卡上方，间距=两排卡的间隔(约12.8dp)。
         // 卡带上排顶 y≈311dp(从舞台顶算)，文字底边目标 y=311−12.8≈298dp；
         // 内容区可用底 y=540−16(padding)=524dp，减去文字 bottomMargin 8dp 与间隔，
-        // spacer = 524−298−8 = 218dp。顶部弹性 spacer 吃剩余空间 → 文字底边恒定贴卡、与行数无关。
         View homeBottomSpacer = new View(this);
-        contentArea.addView(homeBottomSpacer, new LinearLayout.LayoutParams(-1, dp(218)));
-        // ★用户定稿(12-06)：统计文字到「从左数第4张记录卡的左边缘」就折行，右侧留给人物/封面。
-        // 卡片网格(见 HeroCoverStripView.onDraw)：margin=0.035W, slot=0.93W/5, 槽内 inset=slot*0.04，
-        // 第4张(col=3)左缘 = margin+3*slot+inset = 0.60044*W；文字起点=contentArea 左 padding 30dp。
-        // 布局完成后按运行时宽度算一次（只设宽度，不动文字；refreshHomeStats 只 setText 不改宽度）。
-        final TextView statRef = status;
-        final View bottomSpacerRef = homeBottomSpacer;
-        statRef.getViewTreeObserver().addOnGlobalLayoutListener(new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
-            @Override public void onGlobalLayout() {
-                if (statRef.getViewTreeObserver().isAlive())
-                    statRef.getViewTreeObserver().removeOnGlobalLayoutListener(this);
-                int W = homeHeroCard != null ? homeHeroCard.getWidth() : 0;
-                if (W <= 0) return;
-                int target = Math.max(dp(160), Math.round(W * 0.60044f) - dp(30));
-                android.view.ViewGroup.LayoutParams lp = statRef.getLayoutParams();
-                if (lp != null && lp.width != target) { lp.width = target; statRef.setLayoutParams(lp); }
-                // 标题行与统计文字同宽 → 心率右缘落在同一条右对齐线上
-                android.view.ViewGroup.LayoutParams tlp = titleRow.getLayoutParams();
-                if (tlp != null && tlp.width != target) { tlp.width = target; titleRow.setLayoutParams(tlp); }
-                // ★用户定稿(12-07)：标题行中心与左侧「首页」高亮方块横轴对齐（用户PS图定稿）。
-                // 测两者在屏幕上的中心 Y 差，用底部 spacer 抵消：让标题块整体下移，统计文字/名牌随之对齐。
-                if (navButtons != null && navButtons.length > 0 && navButtons[0] != null) {
-                    int[] navLoc = new int[2], titleLoc = new int[2];
-                    navButtons[0].getLocationOnScreen(navLoc);
-                    titleRow.getLocationOnScreen(titleLoc);
-                    int navCy = navLoc[1] + navButtons[0].getHeight() / 2;
-                    int titleCy = titleLoc[1] + titleRow.getHeight() / 2;
-                    int delta = navCy - titleCy; // >0：左侧方块更低，标题需要下移对齐
-                    // 底部 spacer 变小 → 弹性顶部 spacer 变大 → 标题块整体下移；delta>0 时减小 spacer。
-                    int newH = ((ViewGroup.LayoutParams) bottomSpacerRef.getLayoutParams()).height - delta;
-                    if (Math.abs(delta) > dp(2)) {
-                        android.view.ViewGroup.LayoutParams bp = bottomSpacerRef.getLayoutParams();
-                        bp.height = Math.max(dp(40), newH);
-                        bottomSpacerRef.setLayoutParams(bp);
-                    }
-                }
+        contentArea.addView(homeBottomSpacer,new LinearLayout.LayoutParams(-1,dp(112)));
+        stage.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
+            if(b<=t||r<=l)return;
+            int h=b-t,w=r-l;
+            int space=Math.max(0,Math.round(.215f*h)-dp(6));
+            ViewGroup.LayoutParams lp=homeBottomSpacer.getLayoutParams();
+            if(lp.height!=space){lp.height=space;homeBottomSpacer.setLayoutParams(lp);}
+            int width=Math.max(dp(160),Math.round(w*.68f)-dp(30));
+            for(View part:new View[]{statsView,titleRow,introArea}){
+                ViewGroup.LayoutParams params=part.getLayoutParams();
+                if(params.width!=width){params.width=width;part.setLayoutParams(params);}
             }
         });
 
@@ -12045,9 +13978,23 @@ public final class MainActivity extends Activity {
         // 最近记录只在下方横排封面卡片带展示，不再重复一份文字列表（避免整页信息出现两遍显乱）
         // 前景统计叠在背景层之上，占满舞台（FrameLayout 后加的在上层）
         stage.addView(sv, new FrameLayout.LayoutParams(-1, -1));
-
-        root.addView(stage, new LinearLayout.LayoutParams(0, -1, 1));
+        FrameLayout.LayoutParams codeLp=new FrameLayout.LayoutParams(dp(260),dp(44),Gravity.RIGHT|Gravity.BOTTOM);
+        stage.addView(codeLabel,codeLp);
+        codeLabel.setElevation(dp(30));
+        stage.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
+            int stageW=r-l,stageH=b-t;
+            int width=Math.round(stageW*.52f),height=Math.round(stageH*.185f);
+            int spacing=Math.round(stageW*.93f/5f*.08f);
+            int gap=Math.round(stageH*.215f)+spacing;
+            codeLp.rightMargin=Math.round(stageW*.035f+spacing*.5f);
+            codeLp.height=height;
+            if(width>0&&(codeLp.width!=width||codeLp.bottomMargin!=gap||codeLabel.getHeight()!=height)){
+                codeLp.width=width;codeLp.bottomMargin=gap;codeLabel.setLayoutParams(codeLp);
+            }
+        });
+        root.addView(stage,new LinearLayout.LayoutParams(0,-1,1));
         installScreen();
+        outlineHomeText(root);
         // installScreen 后 View 才attach窗口，此刻抢焦才拿得到真实焦点（三次兜底）。
         // 否则焦点悬空→方向键无落点，只剩系统返回键有反应。
         focusNextFrame(homeFocusTarget);
@@ -12057,8 +14004,8 @@ public final class MainActivity extends Activity {
     /** 首页标题：精确到人「<昵称>的运动记录」；没有任何玩家卡时才显示「运动记录」。 */
     private String homeTitleText() {
         PlayerCard c = findCard(homeSelectedCardId);
-        if (c == null) return "运动记录";
-        return c.name + "的运动记录";
+        if (c == null) return tr("运动记录");
+        return theme.strings==null||"zh-Hans".equals(theme.language)?c.name+"的运动记录":c.name+" · "+tr("运动记录");
     }
 
     // ==================== 首页顶部三卡片：玩家榜/歌曲榜/在线PK ====================
@@ -12850,7 +14797,7 @@ public final class MainActivity extends Activity {
             if (arr != null) for (int i = 0; i < arr.length(); i++) {
                 org.json.JSONObject s = arr.getJSONObject(i);
                 String id = s.optString("id", "");
-                if (!id.isEmpty()) webSongMap.put(id, s);
+                if (!id.isEmpty()) { webSongMap.put(id, s); webSongMap.put(id.toLowerCase(Locale.ROOT), s); }
             }
             webSongMapLoaded = true;
         } catch (Exception ignored) {}
@@ -12883,28 +14830,21 @@ public final class MainActivity extends Activity {
     }
 
     /** 玩到一首歌后：上报未知版本(资料) + 未知歌曲(资料+封面)。全部后台线程、失败静默。 */
-    private void reportUnknownAfterPlay(final String songId, final String title) {
-        if (BuildConfig.PUBLIC_EDITION) return;
+    private void reportUnknownAfterPlay(String songId, SongRef ref, String title) {
+        if (BuildConfig.PUBLIC_EDITION || ref == null || songId == null || songId.isEmpty()) return;
+        final String id = songId.toLowerCase(Locale.ROOT);
         BOARD_EXECUTOR.execute(() -> {
-            // 未知歌曲：不在网站已启用库 → 上报资料+封面
-            if (songId != null && !songId.isEmpty() && !webSongMap.containsKey(songId)) {
-                java.util.Set<String> reported = reportedSet(PREF_REPORTED_SONGS);
-                if (!reported.contains(songId)) {
-                    try {
-                        String artist = songArtistFor(songId);
-                        String ver = "";
-                        Bitmap cov = null;
-                        SongRef ref = findRefById(songId);
-                        if (ref != null) {
-                            ver = ref.idxOriginal == null ? "" : ref.idxOriginal;
-                            cov = coverOfNewIpkQuiet(ref);
-                        }
-                        byte[] covBytes = jpegBytes(cov, 2_000_000);
-                        String mime = "image/jpeg";
-                        org.json.JSONObject r = ScoreApi.songReport(songId, title, artist, ver, covBytes, mime);
-                        if (r != null && r.optBoolean("ok", false)) markReported(PREF_REPORTED_SONGS, songId);
-                    } catch (Exception ignored) {}
+            if (webSongMap.containsKey(id) || reportedSet(PREF_REPORTED_SONGS).contains(id)) return;
+            try {
+                String artist = ref.idxArtist == null ? "" : ref.idxArtist;
+                String version = ref.idxOriginal == null ? "" : ref.idxOriginal;
+                byte[] cover = jpegBytes(coverOfNewIpkQuiet(ref), 2_000_000);
+                JSONObject response = ScoreApi.songReport(id, title, artist, version, cover, "image/jpeg");
+                if (response != null && response.optBoolean("ok", false)) {
+                    markReported(PREF_REPORTED_SONGS, id);
                 }
+            } catch (Exception e) {
+                Log.w(TAG, "歌曲资料上报失败：" + id, e);
             }
         });
     }
@@ -13019,8 +14959,8 @@ public final class MainActivity extends Activity {
                     org.json.JSONObject one = arr.optJSONObject(i);
                     if (one == null) continue;
                     String sid = one.optString("song_id", "");
-                    if (sid.isEmpty() || (webSongMapLoaded && !webSongMap.containsKey(sid))) {
-                        remain.put(one); // 后台尚未启用该歌曲 → 保留，等歌曲库刷新
+                    if (sid.isEmpty()) {
+                        remain.put(one); // 缺少歌曲 ID 的旧记录保留供排查
                         continue;
                     }
                     if (one.optLong("next_ts", 0) > now) { remain.put(one); continue; } // 退避中
@@ -13042,9 +14982,31 @@ public final class MainActivity extends Activity {
                     }
                     remain.put(one);
                 }
-                final org.json.JSONArray finalRemain = remain;
-                synchronized (PENDING_SUBMIT_LOCK) { savePendingSubmitArray(finalRemain); }
-                if (finalRemain.length() > 0) schedulePendingFlush();
+                java.util.Set<String> attempted = new java.util.HashSet<>();
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject record = arr.optJSONObject(i);
+                    if (record != null) attempted.add(record.optString("submission_id", ""));
+                }
+                java.util.HashMap<String, JSONObject> retries = new java.util.HashMap<>();
+                for (int i = 0; i < remain.length(); i++) {
+                    JSONObject record = remain.optJSONObject(i);
+                    if (record != null) retries.put(record.optString("submission_id", ""), record);
+                }
+                int pendingCount;
+                synchronized (PENDING_SUBMIT_LOCK) {
+                    JSONArray latest = pendingSubmitArray();
+                    JSONArray merged = new JSONArray();
+                    for (int i = 0; i < latest.length(); i++) {
+                        JSONObject record = latest.optJSONObject(i);
+                        if (record == null) continue;
+                        String id = record.optString("submission_id", "");
+                        if (id.isEmpty() || !attempted.contains(id)) merged.put(record);
+                        else if (retries.containsKey(id)) merged.put(retries.get(id));
+                    }
+                    savePendingSubmitArray(merged);
+                    pendingCount = merged.length();
+                }
+                if (pendingCount > 0) schedulePendingFlush();
             } catch (Exception ignored) {}
         });
     }
@@ -13148,18 +15110,18 @@ public final class MainActivity extends Activity {
     /** 从选角页发起公开PK：用当前认领玩家身份 + 当前歌曲，pk_create(mode=open)，等待60秒玩家加入。 */
     private void startPkFromSelect() {
         if (!rankOpts.pkEnabled) {
-            Toast.makeText(this, "在线PK暂未开放", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("在线PK暂未开放"), Toast.LENGTH_SHORT).show();
             return;
         }
         if (!inSelectScreen || selectRef == null) return;
         // 至少一名玩家按 OK 认领（与开跳一致）；试听模式无玩家身份，不能发起PK
         if (enjoySelected || simDemoOn || !hasSelPlayerOk()) {
-            Toast.makeText(this, "请先选择人物认领玩家", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("请先选择人物认领玩家"), Toast.LENGTH_SHORT).show();
             return;
         }
         String songId = selectRef.idxId;
         if (songId == null || songId.isEmpty()) {
-            Toast.makeText(this, "当前歌曲无网站ID，无法发起PK", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("当前歌曲无网站ID，无法发起PK"), Toast.LENGTH_SHORT).show();
             return;
         }
         // 取第一个已认领、有档案ID的玩家作本人身份
@@ -13168,7 +15130,7 @@ public final class MainActivity extends Activity {
             if (p.coach >= 0 && p.cardId != null && !p.cardId.isEmpty()) { me = p; break; }
         }
         if (me == null) {
-            Toast.makeText(this, "请先选择人物认领玩家", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("请先选择人物认领玩家"), Toast.LENGTH_SHORT).show();
             return;
         }
         PlayerCard pc = findCard(me.cardId);
@@ -13184,24 +15146,24 @@ public final class MainActivity extends Activity {
         cancelSelectHint();
         stopSelBeat();
         stopStartBtnPulse();
-        Toast.makeText(this, "正在发起PK…", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, tr("正在发起PK…"), Toast.LENGTH_SHORT).show();
         PK_EXECUTOR.execute(() -> {
             try {
                 org.json.JSONObject r = ScoreApi.pkCreateOpen(s.playerId, s.nickname, s.songId, s.biliUid, s.avatar);
                 if (r.has("error")) {
                     final String err = r.optString("error", "发起失败");
-                    ui.post(() -> Toast.makeText(MainActivity.this, "发起PK失败：" + err, Toast.LENGTH_SHORT).show());
+                    ui.post(() -> Toast.makeText(MainActivity.this, tr("发起PK失败：") + err, Toast.LENGTH_SHORT).show());
                     return;
                 }
                 s.token = r.optString("participant_token", "");
                 org.json.JSONObject pk = r.optJSONObject("pk");
                 if (s.token.isEmpty() || pk == null) {
-                    ui.post(() -> Toast.makeText(MainActivity.this, "发起PK失败：返回数据异常", Toast.LENGTH_SHORT).show());
+                    ui.post(() -> Toast.makeText(MainActivity.this, tr("发起PK失败：返回数据异常"), Toast.LENGTH_SHORT).show());
                     return;
                 }
                 s.matchId = pk.optString("match_id", "");
                 if (s.matchId.isEmpty()) {
-                    ui.post(() -> Toast.makeText(MainActivity.this, "发起PK失败：无比赛编号", Toast.LENGTH_SHORT).show());
+                    ui.post(() -> Toast.makeText(MainActivity.this, tr("发起PK失败：无比赛编号"), Toast.LENGTH_SHORT).show());
                     return;
                 }
                 pkSession = s;
@@ -13210,7 +15172,7 @@ public final class MainActivity extends Activity {
                 ui.post(() -> enterPkWaitOnSelect());
             } catch (Exception e) {
                 final String msg = e.getMessage() == null ? "网络异常" : e.getMessage();
-                ui.post(() -> Toast.makeText(MainActivity.this, "发起PK失败：" + msg, Toast.LENGTH_SHORT).show());
+                ui.post(() -> Toast.makeText(MainActivity.this, tr("发起PK失败：") + msg, Toast.LENGTH_SHORT).show());
             }
         });
     }
@@ -13245,7 +15207,7 @@ public final class MainActivity extends Activity {
         selPkWaitTv.setVisibility(View.VISIBLE);
         // PK球→取消PK（宽胶囊样式）
         selPkBtn.setVisibility(View.VISIBLE);
-        selPkBtn.setText("取消PK");
+        selPkBtn.setText(tr("取消PK"));
         selPkBtn.setBackground(pkPillBtnBg(false));
         LinearLayout.LayoutParams pkLp = new LinearLayout.LayoutParams(dp(theme.selBtnW), dp(theme.selBtnH));
         pkLp.leftMargin = dp(10); pkLp.rightMargin = dp(12);
@@ -13256,8 +15218,8 @@ public final class MainActivity extends Activity {
         selStartBtn.setOnClickListener(v -> {
             if (!rankOpts.pkEnabled || pkSession == null) return;
             // ★用户00:20定稿：只有发起方(房主)能提前开始，加入方B不能。
-            if (!pkSession.isHost) { Toast.makeText(this, "只有发起方可以开始PK", Toast.LENGTH_SHORT).show(); return; }
-            if (pkLastPlayerCount < 2) { Toast.makeText(this, "至少2人才能开始PK", Toast.LENGTH_SHORT).show(); return; }
+            if (!pkSession.isHost) { Toast.makeText(this, tr("只有发起方可以开始PK"), Toast.LENGTH_SHORT).show(); return; }
+            if (pkLastPlayerCount < 2) { Toast.makeText(this, tr("至少2人才能开始PK"), Toast.LENGTH_SHORT).show(); return; }
             PK_EXECUTOR.execute(() -> {
                 try { ScoreApi.pkStart(pkSession.matchId, pkSession.token); } catch (Exception ignored) {}
             });
@@ -13277,13 +15239,13 @@ public final class MainActivity extends Activity {
     private void onPkBallClick() {
         if (roomInSelect || roomOnSongs) return; // ★房间内 PK 球无反应
         if (!rankOpts.pkEnabled) {
-            Toast.makeText(this, "在线PK暂未开放", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("在线PK暂未开放"), Toast.LENGTH_SHORT).show();
             return;
         }
         if (pkQuickJoinChallenge != null && pkQuickJoinChallenge.matchId != null) {
             // 快捷加入：沿用大厅加入流程，用当前认领的玩家身份
             if (enjoySelected || simDemoOn || !hasSelPlayerOk()) {
-                Toast.makeText(this, "请先选择人物认领玩家", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, tr("请先选择人物认领玩家"), Toast.LENGTH_SHORT).show();
                 return;
             }
             PkPending pend = new PkPending();
@@ -13292,7 +15254,7 @@ public final class MainActivity extends Activity {
             pend.songRef = selectRef;
             SelPlayer me = null;
             for (SelPlayer p : selPlayers) if (p.coach >= 0 && p.cardId != null && !p.cardId.isEmpty()) { me = p; break; }
-            if (me == null) { Toast.makeText(this, "请先选择人物认领玩家", Toast.LENGTH_SHORT).show(); return; }
+            if (me == null) { Toast.makeText(this, tr("请先选择人物认领玩家"), Toast.LENGTH_SHORT).show(); return; }
             cancelSelectCountdown(); cancelSelectHint(); stopSelBeat(); stopStartBtnPulse();
             joinPkFromSelect(pend, me);
         } else {
@@ -13305,6 +15267,14 @@ public final class MainActivity extends Activity {
     private void restorePkBallStyle() {
         if (selPkBtn == null) return;
         selPkBtn.setBackground(pkBallBg());
+        // Keep the theme's text size and 52dp circle on the same design scale.
+        selPkBtn.setPadding(0,0,0,0);
+        selPkBtn.setMinWidth(0);
+        selPkBtn.setMinimumWidth(0);
+        selPkBtn.setGravity(android.view.Gravity.CENTER);
+        selPkBtn.setIncludeFontPadding(false);
+        selPkBtn.setSingleLine(true);
+        selPkBtn.setText("PK");
         selPkBtn.setTextSize(theme.selBtnTextSp);
         android.widget.LinearLayout.LayoutParams lp =
                 new android.widget.LinearLayout.LayoutParams(dp(52), dp(52));
@@ -13364,7 +15334,7 @@ public final class MainActivity extends Activity {
         boolean host = pkSession != null && pkSession.isHost;
         boolean real = host && canStart;
         selStartBtn.setEnabled(true); // 保持可聚焦，禁用态改用背景色区分
-        selStartBtn.setText(real ? "开始PK" : (host ? "等待PK玩家" : "等待房主开始"));
+        selStartBtn.setText(real ? tr("开始PK") : (host ? tr("等待PK玩家") : tr("等待房主开始")));
         selStartBtn.setBackground(real ? pkPillBtnBg(true) : pkPillBtnBg(false));
         selStartBtn.setTextColor(0xFFFFFFFF);
     }
@@ -13570,7 +15540,7 @@ public final class MainActivity extends Activity {
                         // 已有人加入后被取消（如房主主动取消）仍显示原取消原因。
                         final boolean noJoin = pcount < 2;
                         ui.post(() -> {
-                            Toast.makeText(this, noJoin ? "暂无人加入" : ("PK取消：" + reason), Toast.LENGTH_SHORT).show();
+                            Toast.makeText(this, noJoin ? tr("暂无人加入") : (tr("PK取消：") + reason), Toast.LENGTH_SHORT).show();
                             if (pkWaitingOnSelect) pkCancelStaySelect(); else pkCancelAndHome();
                         });
                         return;
@@ -13595,7 +15565,7 @@ public final class MainActivity extends Activity {
                         return;
                     } else if ("completed".equals(status)) {
                         ui.post(() -> {
-                            Toast.makeText(this, "PK已结束", Toast.LENGTH_SHORT).show();
+                            Toast.makeText(this, tr("PK已结束"), Toast.LENGTH_SHORT).show();
                             if (pkWaitingOnSelect) pkCancelStaySelect(); else pkCancelAndHome();
                         });
                         return;
@@ -13659,7 +15629,7 @@ public final class MainActivity extends Activity {
         final PkSession cur = pkSession;
         if (cur != null && cur.isHost && pkLastPlayerCount >= 2 && !pkExitConfirmShown) {
             pkExitConfirmShown = true;
-            gameDialog("退出PK", "已有玩家加入，确认退出PK？", null,
+            gameDialog(tr("退出PK"), tr("已有玩家加入，确认退出PK？"), null,
                     new String[]{"确认退出", "继续等待"},
                     new Runnable[]{
                             () -> { pkExitConfirmShown = false; doPkWaitBackToSongs(); },
@@ -13720,7 +15690,7 @@ public final class MainActivity extends Activity {
         PK_EXECUTOR.execute(this::loadPkWinRates);
         SongRef ref = pkSession.songRef;
         ui.post(() -> playSong(ref));
-        Toast.makeText(this, "PK开始！", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, tr("PK开始！"), Toast.LENGTH_SHORT).show();
     }
 
     /** 游戏中每10秒上报真实当前分数（从 frameCallback 主线程调用，仅判断时刻，网络在 PK_EXECUTOR）。 */
@@ -14291,11 +16261,12 @@ public final class MainActivity extends Activity {
      *  （圆角 dp24 底 + 聚焦/选中粗描边 + 对比文字色），替换原来的方块 button()。 */
     private Button rankPillButton(String s) {
         Button b = new Button(this);
-        b.setText(s); b.setAllCaps(false);
+        b.setText(tr(s)); b.setAllCaps(false);
         b.setSingleLine(true);
         b.setTextSize(theme.selBtnTextSp); // ★与选角页按钮同字号
         // ★用户0.1007：顶部按钮统一收窄——榜单顶部多一个一键挑战，缩到100dp并减小内边距，左右两组仍留间隔
         b.setMinWidth(dp(100)); b.setMinimumWidth(dp(100));
+        b.setMinHeight(dp(42)); b.setMinimumHeight(dp(42));
         b.setBackground(selBarBtnBg(theme.cPanel));
         b.setTextColor(barBtnTextColors(theme.cPanel, theme.cText));
         b.setPadding(dp(12), dp(7), dp(12), dp(7));
@@ -14361,6 +16332,13 @@ public final class MainActivity extends Activity {
     }
 
     /** 排行榜一行：名次(彩色) + 圆形头像/封面 + 主标题 + 副信息 + 右端分数。可聚焦、selector 高亮。 */
+    private static String rankScoreDate(long epochSeconds) {
+        if (epochSeconds <= 0) return "";
+        java.text.SimpleDateFormat format = new java.text.SimpleDateFormat("yyyy-MM-dd", Locale.ROOT);
+        format.setTimeZone(java.util.TimeZone.getTimeZone("Asia/Shanghai"));
+        return format.format(new java.util.Date(epochSeconds * 1000L));
+    }
+
     private LinearLayout rankAvatarRow(int pos, String title, String sub, String scoreText,
                                        String mediaId, int mediaType, android.view.View.OnClickListener click) {
         LinearLayout row = new LinearLayout(this);
@@ -14451,14 +16429,74 @@ public final class MainActivity extends Activity {
         return gd;
     }
 
+    private final class SongRankLocationView extends View {
+        private static final long DISPLAY_MS = 3000L;
+
+        private final android.text.TextPaint ink = new android.text.TextPaint(Paint.ANTI_ALIAS_FLAG);
+        private final Rect visibleBounds = new Rect();
+        private final String region, date, combined;
+        private CharSequence regionLine = "";
+        private boolean alternate, showDate;
+        private float dateTextSize;
+        private long nextChange;
+
+        SongRankLocationView(String region, String date) {
+            super(MainActivity.this);
+            this.region = region == null ? "" : region;
+            this.date = date;
+            combined = this.region.isEmpty() ? date : date.isEmpty() ? this.region : this.region + " · " + date;
+            ink.setColor(0xFFFFFFFF);
+            ink.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            ink.setShadowLayer(dp(2), 0f, dp(1), 0xE0000000);
+            setContentDescription(combined);
+        }
+
+        @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            int available = Math.max(0, w - dp(10));
+            ink.setTextSize(dp(14));
+            alternate = !region.isEmpty() && !date.isEmpty() && ink.measureText(combined) > available;
+            regionLine = android.text.TextUtils.ellipsize(region, ink, available, android.text.TextUtils.TruncateAt.END);
+            float dateWidth = ink.measureText(date);
+            dateTextSize = dateWidth > available ? dp(14) * available / dateWidth : dp(14);
+            showDate = false;
+            nextChange = 0;
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            if (getWidth() <= dp(10) || combined.isEmpty()) return;
+
+            if (alternate && getLocalVisibleRect(visibleBounds)) {
+                long now = android.os.SystemClock.uptimeMillis();
+                if (nextChange == 0 || now >= nextChange) {
+                    showDate = nextChange != 0 && !showDate;
+                    nextChange = now + DISPLAY_MS;
+                    postInvalidateDelayed(DISPLAY_MS);
+                }
+            }
+
+            boolean dateOnly = region.isEmpty() || (alternate && showDate);
+            ink.setTextSize(dateOnly ? dateTextSize : dp(14));
+            Paint.FontMetrics metrics = ink.getFontMetrics();
+            CharSequence value = dateOnly ? date : alternate || date.isEmpty() ? regionLine : combined;
+            float baseline = (getHeight() - metrics.ascent - metrics.descent) * 0.5f;
+            canvas.drawText(value, 0, value.length(), dp(5), baseline, ink);
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            nextChange = 0;
+            showDate = false;
+            super.onDetachedFromWindow();
+        }
+    }
+
     private FrameLayout songRankCoverCard(final int pos, final String songId, String title, String artist,
-                                          final String playerId, String who, String region, final long score,
+                                          final String playerId, String who, String region, final long score, String achievementDate,
                                           int cardWPx, android.view.View.OnClickListener click) {
         FrameLayout card = new FrameLayout(this);
         card.setFocusable(true);
         card.setBackground(songRankCardBg()); // ★用户12-07定稿：聚焦用白描边高亮，不放大
         // ★用户12-07：文字限宽按真实卡片宽度算（原来写死dp200，宽屏上卡片更宽导致"空很多就省略号"）
-        int cw = Math.max(dp(150), cardWPx - dp(22));
+
         // 1) 封面铺底（本地优先→网络兜底）
         final ImageView cover = new ImageView(this);
         cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -14481,12 +16519,12 @@ public final class MainActivity extends Activity {
         topBox.setOrientation(LinearLayout.VERTICAL);
         ImageView nameIv = new ImageView(this);
         // ★用户12-07：歌名字号固定不缩小，超出显示区域末尾加"…"；歌手字号13→12、行距dp0→-3收紧
-        nameIv.setImageBitmap(rankCoverText(title, 18, 0xFFFFFFFF, cw - dp(52), true, true));
+        nameIv.setImageBitmap(rankCoverText(title, 18, 0xFFFFFFFF, cardWPx - dp(45), true, true));
         nameIv.setAdjustViewBounds(true);
         topBox.addView(nameIv, new LinearLayout.LayoutParams(-2, -2));
+        ImageView artistIv = new ImageView(this);
         if (artist != null && !artist.isEmpty()) {
-            ImageView artistIv = new ImageView(this);
-            artistIv.setImageBitmap(rankCoverText(artist, 12, 0xFFFFFFFF, cw - dp(52), false, true));
+            artistIv.setImageBitmap(rankCoverText(artist, 12, 0xFFFFFFFF, cardWPx - dp(45), false, true));
             artistIv.setAdjustViewBounds(true);
             topBox.addView(artistIv, new LinearLayout.LayoutParams(-2, -2) {{ topMargin = dp(-6); }});
         }
@@ -14496,6 +16534,15 @@ public final class MainActivity extends Activity {
             gravity = Gravity.TOP | Gravity.RIGHT; rightMargin = dp(11); topMargin = dp(4);
         }});
 
+
+        // Text shadows occupy 5dp on each side. Reserve the actual medal and right inset once.
+        card.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
+            int width=r-l;
+            if(width<=dp(45)||width==or-ol||width==cardWPx&&or==ol)return;
+            nameIv.setImageBitmap(rankCoverText(title,18,Color.WHITE,width-dp(45),true,true));
+            if(artistIv.getParent()!=null)
+                artistIv.setImageBitmap(rankCoverText(artist,12,Color.WHITE,width-dp(45),false,true));
+        });
         // 4) ★左上角：圆形名次徽章（12-07 15:35定稿：1玫红白字/2蓝紫白字/3金黄黑字/4起深色底白字）
         ImageView rankIv = new ImageView(this);
         rankIv.setImageBitmap(rankMedalBitmap(pos + 1, dp(24)));
@@ -14516,44 +16563,37 @@ public final class MainActivity extends Activity {
         bottomBar.addView(avatarIv, new LinearLayout.LayoutParams(dp(32), dp(32)));
         LinearLayout infoBox = new LinearLayout(this);
         infoBox.setOrientation(LinearLayout.VERTICAL);
-        // 行1：玩家昵称（左，weight 撑开） + 分数（右）——同字号 17、白字
+        int infoWidth = cardWPx - dp(10) * 2 - dp(32) - dp(4);
+        // 第一行：昵称在左，右侧保留分数。
         LinearLayout row1 = new LinearLayout(this);
         row1.setOrientation(LinearLayout.HORIZONTAL);
         row1.setGravity(Gravity.CENTER_VERTICAL);
-        ImageView whoIv = new ImageView(this);
-        // ★用户12-07 16:56：昵称不缩小、超宽才加"…"；限宽按 row1 真实可用空间动态算，
-        //   用满"昵称到分数之间"的全部宽度（原来写死 cw-dp88 再加内部padding，离分数很宽就提前省略）。
-        //   row1宽 = 卡片宽 - bottomBar左右各10 - 头像32 - infoBox左边距4
-        Bitmap scoreBmp = rankCoverText(String.valueOf(score), 17, 0xFFFFFFFF, dp(90));
-        int row1WPx = Math.max(dp(80), cardWPx - dp(56));
-        // ★用户12-07 17:14三次修正：限宽取「原 cw-dp(52)」与「行宽-分数位图宽」两者较大值。
-        //   之前只用后者，在4列小卡片上扣掉头像/边距/分数后极小、卡在下限→只剩一个字，比原版更短。
-        //   取 max 保证绝不低于原版(cw-dp52 比原 cw-dp88 宽36dp)，大卡片又能用满到分数前的空间。
-        int whoMaxPx = Math.max(cw - dp(52), row1WPx - scoreBmp.getWidth());
-        whoIv.setImageBitmap(rankCoverText(who == null ? "" : who, 17, 0xFFFFFFFF, whoMaxPx, true));
-        whoIv.setAdjustViewBounds(true);
-        row1.addView(whoIv, new LinearLayout.LayoutParams(-2, -2));
-        row1.addView(new View(this), new LinearLayout.LayoutParams(0, -2, 1f)); // 弹性占位：分数顶到右
+        Bitmap scoreBitmap = rankCoverText(String.valueOf(score), 17, 0xFFFFFFFF, dp(90));
+        int nicknameWidth = infoWidth - scoreBitmap.getWidth();
+        if (who != null && !who.isEmpty() && nicknameWidth > dp(12)) {
+            ImageView nickname = new ImageView(this);
+            nickname.setImageBitmap(rankCoverText(who, 17, 0xFFFFFFFF, nicknameWidth, true));
+            nickname.setAdjustViewBounds(true);
+            row1.addView(nickname, new LinearLayout.LayoutParams(-2, -2));
+        }
+        row1.addView(new View(this), new LinearLayout.LayoutParams(0, 0, 1f));
         ImageView scoreIv = new ImageView(this);
-        scoreIv.setImageBitmap(scoreBmp);
+        scoreIv.setImageBitmap(scoreBitmap);
         scoreIv.setAdjustViewBounds(true);
         row1.addView(scoreIv, new LinearLayout.LayoutParams(-2, -2));
         infoBox.addView(row1, new LinearLayout.LayoutParams(-1, 0, 1f));
-        // 行2：地区（左，weight 撑开） + 五星（右）——地区字号14、五星dp15，五星纯色无描边
+
+        // 第二行：地区按可用宽度省略，星级保持完整并贴右。
         LinearLayout row2 = new LinearLayout(this);
         row2.setOrientation(LinearLayout.HORIZONTAL);
         row2.setGravity(Gravity.CENTER_VERTICAL);
-        ImageView regIv = new ImageView(this);
-        if (region != null && !region.isEmpty()) regIv.setImageBitmap(rankCoverText(region, 14, 0xFFFFFFFF, cw - dp(116)));
-        regIv.setAdjustViewBounds(true);
-        row2.addView(regIv, new LinearLayout.LayoutParams(-2, -2));
-        row2.addView(new View(this), new LinearLayout.LayoutParams(0, -2, 1f));
+        Bitmap stars = rankStarPlain(rankStars((int) score), starLevel((int) score), dp(15));
+        SongRankLocationView location = new SongRankLocationView(region, achievementDate);
+        row2.addView(location, new LinearLayout.LayoutParams(0, -1, 1f));
         ImageView starIv = new ImageView(this);
-        starIv.setImageBitmap(rankStarPlain(rankStars((int) score), starLevel((int) score), dp(15)));
-        starIv.setAdjustViewBounds(true);
-        row2.addView(starIv, new LinearLayout.LayoutParams(-2, -2));
+        starIv.setImageBitmap(stars);
+        row2.addView(starIv, new LinearLayout.LayoutParams(stars.getWidth(), stars.getHeight()));
         infoBox.addView(row2, new LinearLayout.LayoutParams(-1, 0, 1f));
-        // ★infoBox 高度固定=头像高(约dp32)，两行各占一半；bottomBar 明确贴卡片底部，不再 wrap_content 被撑高。
         bottomBar.addView(infoBox, new LinearLayout.LayoutParams(0, dp(40), 1f) {{ leftMargin = dp(4); }});
         card.addView(bottomBar, new FrameLayout.LayoutParams(-1, dp(42)) {{
             gravity = Gravity.BOTTOM | Gravity.LEFT; leftMargin = dp(10); rightMargin = dp(10); bottomMargin = dp(4);
@@ -14702,7 +16742,7 @@ public final class MainActivity extends Activity {
         atHome = false;
         if (rankPeriod == null) rankPeriod = rankDefaultPeriod();
         rankScreenShell("玩家排行榜");
-        status.setText(periodLabel(rankPeriod) + " · 加载中…");
+        status.setText(periodLabel(rankPeriod) + tr(" · 加载中…"));
         BOARD_EXECUTOR.execute(() -> {
             loadWebSongs();
             final String period = rankPeriod;
@@ -14714,7 +16754,7 @@ public final class MainActivity extends Activity {
                 if (f == null || f.length() == 0) {
                     addRankLoadFailed(); // 说明：加载失败显示重试，不伪造数据
                 } else {
-                    status.setText(periodLabel(period) + " · 共 " + f.length() + " 位玩家");
+                    status.setText(periodLabel(period) + tr(" · 共 ") + f.length() + tr(" 位玩家"));
                     for (int i = 0; i < f.length(); i++) {
                         try {
                             org.json.JSONObject e = f.getJSONObject(i);
@@ -14743,7 +16783,7 @@ public final class MainActivity extends Activity {
         atHome = false;
         if (rankPeriod == null) rankPeriod = rankDefaultPeriod();
         rankScreenShell(rankOpts.homeTitle); // 标题=后台 home_title
-        status.setText(periodLabel(rankPeriod) + " · 加载中…");
+        status.setText(periodLabel(rankPeriod) + tr(" · 加载中…"));
         BOARD_EXECUTOR.execute(() -> {
             loadWebSongs();
             final String period = rankPeriod;
@@ -14755,11 +16795,13 @@ public final class MainActivity extends Activity {
                 if (f == null || f.length() == 0) {
                     addRankLoadFailed();
                 } else {
-                    status.setText(periodLabel(period) + " · 共 " + f.length() + " 首");
+                    status.setText(periodLabel(period) + tr(" · 共 ") + f.length() + tr(" 首"));
                     // ★用户12-07定稿：第一行3首、第二行起每行4首；结尾行不拉伸、留空。
                     rankGridStart = rankButtons.size(); // 顶部按钮之后=首个封面卡片；网格导航以此界区分
                     root.setClipChildren(false); // 允许聚焦卡片放大不被裁
-                    int dispW = getResources().getDisplayMetrics().widthPixels;
+                    int dispW = root.getWidth();
+                    if(dispW<=0 && castPresentation!=null)dispW=castPresentation.stage().getWidth();
+                    if(dispW<=0)dispW=getResources().getDisplayMetrics().widthPixels;
                     int availW = dispW - dp(20) * 2;   // root 左右 padding
                     int gap = dp(12); // ★用户12-07 15:48：卡片间距 dp8→dp12
                     final int col4W = (availW - gap * 3) / 4; // 4列单行时的单卡宽度（结尾行按此固定宽留空）
@@ -14785,17 +16827,16 @@ public final class MainActivity extends Activity {
                             long score = e.optLong("score", 0);
                             final String finalSid = sid;
                             int realCardW = firstRow ? (availW - gap * 2) / 3 : col4W; // 第一行3列平分、其余4列定宽
-                            FrameLayout card = songRankCoverCard(i, sid, name, artist, pid, who, region, score,
+                            FrameLayout card = songRankCoverCard(i, sid, name, artist, pid, who, region, score, rankScoreDate(e.optLong("created")),
                                     realCardW, v -> songDetailScreen(finalSid)); // ★点进单曲榜
-                            // 第一行3首=平分整行(weight)；第二行起4首=固定列宽，结尾不足留空
-                            if (firstRow) {
-                                gridRow.addView(card, new LinearLayout.LayoutParams(0, dp(96), 1f) {{
-                                    leftMargin = (idxInRow == 0) ? 0 : gap;
-                                }});
-                            } else {
-                                gridRow.addView(card, new LinearLayout.LayoutParams(col4W, dp(96)) {{
-                                    leftMargin = (idxInRow == 0) ? 0 : gap;
-                                }});
+                            int columns=firstRow?3:4;
+                            LinearLayout.LayoutParams cell=new LinearLayout.LayoutParams(0,dp(96),1f);
+                            cell.leftMargin=idxInRow==0?0:gap;
+                            gridRow.addView(card,cell);
+                            if(i==f.length()-1)for(int j=idxInRow+1;j<columns;j++){
+                                LinearLayout.LayoutParams blank=new LinearLayout.LayoutParams(0,1,1f);
+                                blank.leftMargin=gap;
+                                gridRow.addView(new View(this),blank);
                             }
                             rankButtons.add(card);
                             // ★用户12-07 15:49定稿：卡片逐个淡入显示（alpha 0→1，按顺序错开），
@@ -14877,7 +16918,7 @@ public final class MainActivity extends Activity {
         // ★用户12-07：封面行移到"返回+周期"按钮行的下边（head 之后 index1），状态文字融合进封面第三行。
         if (rankTitleView != null) rankTitleView.setVisibility(View.GONE); // 标题已融合进封面行第三行
         root.addView(songRankInfoBanner(songId), 1, new LinearLayout.LayoutParams(-1, -2) {{ bottomMargin = dp(10); }});
-        status.setText("单曲榜 " + periodLabel(rankPeriod) + " 共 … 位玩家");
+        status.setText(tr("单曲榜 ") + periodLabel(rankPeriod) + tr(" 共 … 位玩家"));
         BOARD_EXECUTOR.execute(() -> {
             final String period = rankPeriod;
             org.json.JSONArray es = null;
@@ -14890,9 +16931,9 @@ public final class MainActivity extends Activity {
                     addRankLoadFailed();
                 } else if (f.length() == 0) {
                     // ★用户12-07：本周0人但本月有人时，接口正常返回空数组——显示 0 人参与，不加名单、不报错。
-                    status.setText("暂无人参与挑战"); // ★用户12-07：0人参与统一文案
+                    status.setText(tr("暂无人参与挑战")); // ★用户12-07：0人参与统一文案
                 } else {
-                    status.setText("单曲榜 " + periodLabel(period) + " 共 " + f.length() + " 位玩家");
+                    status.setText(tr("单曲榜 ") + periodLabel(period) + tr(" 共 ") + f.length() + tr(" 位玩家"));
                     for (int i = 0; i < f.length(); i++) {
                         try {
                             org.json.JSONObject e = f.getJSONObject(i);
@@ -14901,8 +16942,10 @@ public final class MainActivity extends Activity {
                             String region = fmtRegion(e.optString("region", ""));
                             if (region.isEmpty()) region = "未知地区";
                             long score = e.optLong("score", 0);
-                            LinearLayout row = rankAvatarRow(i, name, region,
-                                    String.valueOf(score) + "  " + rankStars((int) score), pid, 0, null);
+
+                            String date = rankScoreDate(e.optLong("created"));
+                            String subtitle = date.isEmpty() ? region : region + " · " + date;
+                            LinearLayout row = rankAvatarRow(i, name, subtitle, String.valueOf(score) + "  " + rankStars((int) score), pid, 0, null);
                             root.addView(row);
                             rankButtons.add(row);
                         } catch (Exception ignored) {}
@@ -14960,7 +17003,7 @@ public final class MainActivity extends Activity {
 
     /** 说明要求：网络不可用/无数据显示加载失败+重试，不伪造数据。 */
     private void addRankLoadFailed() {
-        status.setText("加载失败：网络不可用或服务异常");
+        status.setText(tr("加载失败：网络不可用或服务异常"));
         Button retry = button("重试");
         retry.setOnClickListener(v -> reloadCurrentRankPage());
         root.addView(retry, new LinearLayout.LayoutParams(-2, -2) {{ topMargin = dp(12); }});
@@ -15115,14 +17158,14 @@ public final class MainActivity extends Activity {
     /** PK大厅：只显示本机已有歌曲的公开挑战，一行三个（早期歌曲页样式）。 */
     private void pkLobbyScreen() {
         if (!rankOpts.pkEnabled) {
-            Toast.makeText(this, "在线PK暂未开放", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("在线PK暂未开放"), Toast.LENGTH_SHORT).show();
             return;
         }
         clearRankDetailFlags();
         inPkLobby = true;
         atHome = false;
         screen("在线PK · 大厅");
-        status.setText("加载中…");
+        status.setText(tr("加载中…"));
         pkChallenges.clear();
         BOARD_EXECUTOR.execute(() -> {
             loadRankOptions();
@@ -15204,7 +17247,7 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 pkChallenges.addAll(list);
-                status.setText("共 " + pkChallenges.size() + " 场公开PK，选择歌曲后确认角色加入");
+                status.setText(tr("共 ") + pkChallenges.size() + tr(" 场公开PK，选择歌曲后确认角色加入"));
                 GridView grid = new GridView(MainActivity.this);
                 pkLobbyGrid = grid;
                 grid.setNumColumns(3); // ★用户22:53：一行3首
@@ -15390,9 +17433,7 @@ public final class MainActivity extends Activity {
         if (status == null) return;
         if (homeTitle != null) homeTitle.setText(homeTitleText());
         long[] s = workoutStatsHome(homeWorkoutHistory());
-        status.setText(homeStatLine("今日", s[0], s[1], s[2]) + "\n"
-                + homeYesterdayLine(s[4], s[5]) + "\n"
-                + "本周燃脂" + s[8] + "千卡，本月燃脂" + s[11] + "千卡，累计燃脂" + s[14] + "千卡。");
+        status.setText(formatStats(s));
         loadHomeHeroCovers(); // 重新按当前卡生成封面卡片带（封面 rel 变了会重载，没变也重贴文字）
     }
 
@@ -15401,7 +17442,6 @@ public final class MainActivity extends Activity {
     private FrameLayout homeHeroCard;
     private ImageView homeHeroBgView, homeHeroCoachView, homeHeroEchoView;
     private HeroWipeView homeHeroWipeView;               // 背景「从右向左淡入」遮罩层（画面不动，遮罩右缘向左扫过）
-    private HeroCoverStripView homeHeroStripBack;        // 上排(旧5首)：人物背后的封面带，左对齐，最旧在最左
     private HeroCoverStripView homeHeroStripFront;       // 下排(新5首)：人物前方的封面带，右对齐，最新在最左
     private HeartRateView homeHeartView;                 // 右上角实时心率爱心（无心率不显示）
     private LinearLayout homeHeroInfoOverlay;            // 封面带聚焦时弹出的运动记录浮层（加到 stage 顶层）
@@ -15480,7 +17520,6 @@ public final class MainActivity extends Activity {
     private static String rankDefaultPeriod() { return rankOpts.homePeriod; }
 
     private FrameLayout buildHomeHeroCard() {
-        homeHeroGen++; // 重建卡片：上一轮未完成的异步解码结果作废，避免贴到新卡片
         homeHeroInfoOverlay = null; // 旧浮层随旧 stage 销毁，重建时重新创建
         stopHomeHeroBeat();
         FrameLayout card = new FrameLayout(this);
@@ -15522,11 +17561,9 @@ public final class MainActivity extends Activity {
                      : new int[]{withAlpha(theme.cPanel, 0xC0), withAlpha(theme.cPanel, 0x60), 0x00000000}));
         card.addView(coverShade, new FrameLayout.LayoutParams(-1, -1));
 
-        // ★半环封面带拆两层控制 Z 序：上排(旧5首)在人物背后，下排(新5首)在人物前方。
         // 配色跟主题（歌曲列表同款）：cCard 底 + 按亮度自动选 readableOn 文字色
         int stripCard = withAlpha(theme.cCard, 0xF0), stripText = readableOn(theme.cCard);
-        homeHeroStripBack = new HeroCoverStripView(this, stripCard, stripText, theme.cMuted, 0);
-        card.addView(homeHeroStripBack, new FrameLayout.LayoutParams(-1, -1));
+
 
         // "哒"影子层：与前景同一张立绘放下层，节拍里放大淡出（选角页同款效果）
         homeHeroEchoView = new ImageView(this);
@@ -15541,7 +17578,7 @@ public final class MainActivity extends Activity {
                 new FrameLayout.LayoutParams(-1, -1, Gravity.BOTTOM | Gravity.RIGHT));
 
         // 下排(新5首)：加在人物之后 = 叠在人物前方；右对齐，最新在最左
-        homeHeroStripFront = new HeroCoverStripView(this, stripCard, stripText, theme.cMuted, 1);
+        homeHeroStripFront = new HeroCoverStripView(this, stripCard, stripText, theme.cMuted);
         card.addView(homeHeroStripFront, new FrameLayout.LayoutParams(-1, -1));
 
         // ★心率已移到标题行右端（见 workoutHomeScreen），背景层不再放，避免右上角悬空胶囊。
@@ -15553,7 +17590,7 @@ public final class MainActivity extends Activity {
      *  重建的瞬间被主题底色盖住，看不到闪烁；不用黑色，跟当前皮肤融合。 */
     private void rebuildHomeWithFade() {
         if (isFinishing() || isDestroyed()) return;
-        android.widget.FrameLayout decor = findViewById(android.R.id.content);
+        android.widget.FrameLayout decor = playerContentHost();
         if (decor == null) { workoutHomeScreen(); return; }
         final View mask = new View(this);
         mask.setBackgroundColor(theme != null ? theme.cBg : 0xff17162d);
@@ -15563,7 +17600,7 @@ public final class MainActivity extends Activity {
             if (isFinishing() || isDestroyed()) return;
             try { workoutHomeScreen(); } catch (Exception ignored) {}
             // 重建后 decor 里可能已换新 content，重新拿一次把遮罩挂在最上层再淡出
-            android.widget.FrameLayout decor2 = findViewById(android.R.id.content);
+            android.widget.FrameLayout decor2 = playerContentHost();
             if (decor2 != null && mask.getParent() == null) {
                 decor2.addView(mask, new android.widget.FrameLayout.LayoutParams(-1, -1));
             }
@@ -15688,7 +17725,7 @@ public final class MainActivity extends Activity {
                 String line = sdf.format(new java.util.Date(o.optLong("ts")))
                         + "  " + o.optString("song", "")
                         + "  " + workoutDurationText(o.optLong("durMs"))
-                        + "  " + o.optInt("kcal") + " 千卡  " + o.optInt("score") + " 分";
+                        + "  " + o.optInt("kcal") +  " "+tr("千卡")+"  " + o.optInt("score") + " 分";
                 TextView row = text(line, 13);
                 row.setTextColor(0xFFFFFFFF);
                 row.setSingleLine(true);
@@ -15769,30 +17806,36 @@ public final class MainActivity extends Activity {
         final int gen = ++homeCoversGen;
         if (homeCoversLoading) return;
         ArrayList<SongRef> pool = allRefs != null && !allRefs.isEmpty() ? allRefs : currentRefs;
-        if (pool == null || pool.isEmpty()) { clearHomeHeroCovers(); return; }
+        if (pool == null) pool=new ArrayList<>();
 
-        // 取当前运动记录（演示模式=虚拟记录，关=真实），新→旧最多10条，生成封面与文字
+        // 取当前运动记录（演示模式=虚拟记录，关=真实），新→旧最多5条，生成封面与文字
         // ★半环两行：rels[0]=最新…[9]=最旧；画面下排画[0..4]是最新的5首，上排画[5..9]是较旧的5首。
         org.json.JSONArray hist = homeWorkoutHistory();
         final ArrayList<String> rels = new ArrayList<>();
         final ArrayList<String[]> labels = new ArrayList<>();
         // 用户定稿(12-05 23:43)：卡片左上角日期与时间之间多空一格，不再挤在一起
         java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("MM-dd  HH:mm", java.util.Locale.getDefault());
-        ArrayList<SongRef> shuffled = new ArrayList<>(pool);
-        Collections.shuffle(shuffled, new java.util.Random());
-        for (int i = hist.length() - 1, n = 0; i >= 0 && n < 10; i--, n++) {
+
+
+        ArrayList<org.json.JSONObject> recent=new ArrayList<>();
+        for(int i=hist.length()-1;i>=0;i--){
+            org.json.JSONObject entry=hist.optJSONObject(i);
+            if(entry!=null)recent.add(entry);
+        }
+        Collections.sort(recent,(a,b)->Long.compare(b.optLong("ts"),a.optLong("ts")));
+        for(int n=0;n<Math.min(5,recent.size());n++){
             try {
-                org.json.JSONObject o = hist.getJSONObject(i);
+                org.json.JSONObject o=recent.get(n);
                 String song = o.optString("song", "");
                 String rel = null;
-                for (SongRef r : shuffled) { // 按歌名找封面
+                for (SongRef r : pool) { // 按歌名找封面
                     if (r.idxCover != null && !r.idxCover.isEmpty() && song.equals(r.idxTitle)) {
                         rel = r.idxCover; break;
                     }
                 }
                 // 两台电视曲库不同，记录里的歌在电视2找不到：不再随机贴错封面，
-                // 改用「彩色底 + 通用 verlogo(jd.png)」占位封面，颜色按记录序号轮转。
-                if (rel == null || rels.contains(rel)) {
+                // 改用「彩色底 + 通用 verlogo(dtv.png)」占位封面，颜色按记录序号轮转。
+                if (rel == null) {
                     rel = "__PH__" + (n % CARD_PALETTE.length);
                 }
                 rels.add(rel);
@@ -15812,27 +17855,25 @@ public final class MainActivity extends Activity {
         // 封面路径 + 记录文字都一致才算命中缓存；切卡/演示模式后记录变了必须重贴。
         // ★只比 rel 会在切换到记录条数不同但封面路径相同的卡时，沿用上一个人的文字。
         boolean allCached = homeHeroCovers != null && homeCoverRels != null
-                && homeCoverRels.equals(rels) && homeCoverLabels != null && homeCoverLabels.equals(labels);
+                && homeCoverRels.equals(rels) && homeCoverLabels != null && java.util.Arrays.deepEquals(homeCoverLabels.toArray(),labels.toArray());
         if (allCached) {
-            setBothStrips(homeHeroCovers, labels);
+            setRecentStrip(homeHeroCovers, labels);
             return;
         }
         homeCoversLoading = true;
         work.execute(() -> {
             ArrayList<Bitmap> out = new ArrayList<>();
-            for (String rel : rels) {
-                Bitmap b = iconCache.get(rel);
-                if (b == null) {
-                    if (rel.startsWith("__PH__")) {
-                        int ci = 0;
-                        try { ci = Integer.parseInt(rel.substring(6)); } catch (Exception ignored) {}
-                        b = makePlaceholderCover(CARD_PALETTE[ci % CARD_PALETTE.length]);
-                    } else {
-                        b = readIcon("list/" + rel);
-                    }
-                    if (b != null) iconCache.put(rel, b);
+            java.util.Map<String,Bitmap> shared=new java.util.HashMap<>();
+            for(String rel:rels){
+                Bitmap b=shared.get(rel);
+                if(b==null&&!rel.startsWith("__PH__")){
+                    b=iconCache.get(rel);
+                    if(b==null||b.isRecycled())b=readIcon("list/"+rel);
+
+                    if(b!=null&&!b.isRecycled())shared.put(rel,b);
                 }
-                if (b != null && !b.isRecycled()) out.add(b);
+                if(b==null||b.isRecycled())b=makePlaceholderCover(CARD_PALETTE[out.size()%CARD_PALETTE.length]);
+                out.add(b);
             }
             final ArrayList<Bitmap> fb = out;
             ui.post(() -> {
@@ -15842,7 +17883,7 @@ public final class MainActivity extends Activity {
                 homeHeroCovers = fb; // 常驻内存，退出APP前不再重读
                 homeCoverRels = new ArrayList<>(rels);
                 homeCoverLabels = labels;
-                setBothStrips(fb, labels);
+                setRecentStrip(fb, labels);
             });
         });
     }
@@ -15853,28 +17894,26 @@ public final class MainActivity extends Activity {
         homeHeroCovers = null;
         homeCoverRels = null;
         homeCoverLabels = null;
-        setBothStrips(null, null);
+        setRecentStrip(null, null);
     }
 
-    /** 同一批记录(最多10条)喂给上下两排 View，各自 onDraw 按 row 取新5首/旧5首。 */
-    private void setBothStrips(ArrayList<Bitmap> covers, ArrayList<String[]> records) {
-        if (homeHeroStripBack != null) {
-            homeHeroStripBack.setCovers(covers);
-            homeHeroStripBack.setRecords(records);
-        }
+    private void setRecentStrip(ArrayList<Bitmap> covers, ArrayList<String[]> records) {
+
         if (homeHeroStripFront != null) {
             homeHeroStripFront.setCovers(covers);
             homeHeroStripFront.setRecords(records);
         }
     }
 
-    /** 占位封面：2:1 彩色底 + 中央通用 verlogo(list/verlogo/jd.png)，用于曲库不匹配歌名时。 */
+    /** 占位封面：2:1 彩色底 + 中央通用 verlogo(list/verlogo/dtv.png)，用于曲库不匹配歌名时。 */
     private Bitmap makePlaceholderCover(int color) {
         int w = 320, h = 160;
         Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         Canvas cv = new Canvas(out);
         cv.drawColor(color);
-        Bitmap logo = readIcon("list/verlogo/jd.png");
+        Bitmap logo=readIcon("list/verlogo/dtv.png");
+        if(logo==null)logo=BitmapFactory.decodeResource(getResources(),R.drawable.dtv_default);
+        logo=addShadowToLogo(logo);
         if (logo != null && !logo.isRecycled()) {
             float maxW = w * 0.5f, maxH = h * 0.62f;
             float scale = Math.min(maxW / logo.getWidth(), maxH / logo.getHeight());
@@ -15888,54 +17927,82 @@ public final class MainActivity extends Activity {
         return out;
     }
 
-    /** 首次进首页从全曲随机取一首 + 随机一个领舞者，解码背景/立绘后写入卡片并常驻内存。
-     *  退出APP前不再重随机、不再重复读盘；异步解码用 artWork 线程池，gen 校验防止切页后贴错图。 */
+    /** 启动后从完整曲库抽取一次，切页回来复用图片。 */
     private void loadHomeHero() {
-        loadHomeHeroCovers(); // 封面带首次异步加载，之后从 iconCache 直接取（与背景/人物独立）
-        if (homeHeroBg != null && homeHeroCoach != null) { applyHomeHero(false); return; } // 已缓存，直接贴（不重播入场动画）
+        loadHomeHeroCovers();
+        if (homeHeroCard != null) homeHeroCard.post(() -> loadHeroArt(0));
+    }
+
+    private void loadHeroArt(int attempt) {
+        if (homeHeroCard == null || !homeHeroCard.isAttachedToWindow()) return;
+        if (homeHeroChosen) { applyHomeHero(false); return; }
         if (homeHeroLoading) return;
         ArrayList<SongRef> pool = allRefs != null && !allRefs.isEmpty() ? allRefs : currentRefs;
         if (pool == null || pool.isEmpty()) return;
+
+        java.util.LinkedHashMap<String, SongRef> songs = new java.util.LinkedHashMap<>();
+        for (SongRef candidate : pool) {
+            if (candidate == null) continue;
+            String key = candidate.idxId == null || candidate.idxId.isEmpty() ? candidate.name : candidate.idxId;
+            if (key == null || key.isEmpty()) continue;
+            key = key.toLowerCase(Locale.ROOT);
+            if (!songs.containsKey(key)) songs.put(key, candidate);
+        }
+        if (songs.isEmpty()) return;
+        if (attempt == 0 && recentHomeHeroSongs.isEmpty()) {
+            String previous = getSharedPreferences("home_hero", MODE_PRIVATE).getString("last_song", "");
+            if (songs.containsKey(previous)) recentHomeHeroSongs.add(previous);
+        }
+        int recentLimit = Math.min(5, songs.size() - 1);
+        while (recentHomeHeroSongs.size() > recentLimit) recentHomeHeroSongs.removeFirst();
+        ArrayList<String> choices = new ArrayList<>(songs.keySet());
+        choices.removeAll(recentHomeHeroSongs);
+        if (choices.isEmpty()) choices.addAll(songs.keySet());
+        final String pick = choices.get(homeHeroRandom.nextInt(choices.size()));
+        final SongRef ref = songs.get(pick);
+        recentHomeHeroSongs.remove(pick);
+        recentHomeHeroSongs.addLast(pick);
         homeHeroLoading = true;
-        final SongRef ref = pool.get(new java.util.Random().nextInt(pool.size()));
         int nc = 1;
         try { if (ref.idxCoach != null && !ref.idxCoach.isEmpty()) nc = Integer.parseInt(ref.idxCoach); }
         catch (Exception ignored) {}
         nc = Math.max(1, Math.min(6, nc));
-        final int coachIdx = 1 + new java.util.Random().nextInt(nc);
-        final int gen = homeHeroGen; // 独立代次：重进首页才失效，选角页 selectGen 变化不影响
+        final int coachIdx = 1 + homeHeroRandom.nextInt(nc);
+        final LibraryScan source=activeLibraryScan;
         artWork.execute(() -> {
             Bitmap bg = null, coach = null;
             Ipk ipk = null;
             try {
                 ipk = open(ref);
-                try {
-                    byte[] raw = ipk.read(entry(ipk, ref, "map_bkg.tga.ckd"), 4_000_000);
-                    Bitmap b = decodeArt(raw);
-                    bg = scaleLongEdge(b, 1280);
-                    if (b != bg) b.recycle();
-                } catch (Exception ignored) {}
-                try {
-                    byte[] raw = ipk.read(entry(ipk, ref, "coach_" + coachIdx + ".tga.ckd"), 4_000_000);
-                    Bitmap b = decodeArt(raw);
-                    coach = scaleLongEdge(b, 720);
-                    if (b != coach) b.recycle();
-                } catch (Exception ignored) {}
+                bg=readSelectArt(ipk,ref,"map_bkg.tga.ckd",1600,1_800_000,0,16_000_000);
+                coach=readSelectArt(ipk,ref,"coach_"+coachIdx+".tga.ckd",900,700_000,0,12_000_000);
             } catch (Exception ignored) {
-            } finally { if (ipk != null) try { ipk.close(); } catch (Exception ignored) {} }
+            } finally { if (ipk != null) try { ipk.close(); } catch (Exception | OutOfMemoryError ignored) {} }
             final Bitmap fbg = bg, fcoach = coach;
             ui.post(() -> {
                 homeHeroLoading = false;
-                if (gen != homeHeroGen) { // 已离开首页/重进，丢弃这次解码结果
-                    if (fbg != null && fbg != homeHeroBg) fbg.recycle();
-                    if (fcoach != null && fcoach != homeHeroCoach) fcoach.recycle();
+                if(isDestroyed()||activeLibraryScan!=source){
+                    if(fbg!=null)fbg.recycle();
+                    if(fcoach!=null)fcoach.recycle();
+                    if(!isDestroyed())loadHeroArt(0);
                     return;
                 }
+                if(fcoach==null&&attempt<Math.min(11,songs.size()-1)&&homeHeroCard!=null&&homeHeroCard.isAttachedToWindow()){
+                    if(fbg!=null)fbg.recycle();
+                    loadHeroArt(attempt+1);
+                    return;
+                }
+                if(fbg==null&&fcoach==null)return;
+                homeHeroChosen = true;
+                Log.i(TAG,"Home art selected: "+pick+" background="+(fbg!=null)+" coach="+(fcoach!=null));
                 homeHeroBg = fbg;
                 homeHeroCoach = fcoach;
                 homeHeroRef = ref;
                 homeHeroCoachIndex = coachIdx;
-                applyHomeHero(true); // 首次加载：播入场动画（与选角页同款）
+                if (fcoach != null) {
+                    getSharedPreferences("home_hero", MODE_PRIVATE).edit().putString("last_song", pick).apply();
+                }
+                if (homeHeroCard != null && homeHeroCard.isAttachedToWindow()) applyHomeHero(true);
             });
         });
     }
@@ -16059,7 +18126,7 @@ public final class MainActivity extends Activity {
         else favoriteTimes.put(key, System.currentTimeMillis()); // 收藏时刻：新收藏记当前时间
         saveFavorites();
         refreshAllAdapters();
-        Toast.makeText(this, removed ? "已取消收藏" : "已加入收藏", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, removed ? tr("已取消收藏") : tr("已加入收藏"), Toast.LENGTH_SHORT).show();
     }
 
     private ArrayList<SongRef> favoriteRefs() {
@@ -16110,7 +18177,7 @@ public final class MainActivity extends Activity {
         inFavorites = true;
         ArrayList<SongRef> favs = favoriteRefs();
         showSongs(favs, "收藏");
-        if (favs.isEmpty()) status.setText("还没有收藏歌曲：在歌曲列表高亮后长按确认加入收藏。");
+        if (favs.isEmpty()) status.setText(tr("还没有收藏歌曲：在歌曲列表高亮后长按确认加入收藏。"));
     }
 
     /** 把 refs 转成当前列表用的 Song（元数据预填充，封面按需加载）。 */
@@ -16161,9 +18228,9 @@ public final class MainActivity extends Activity {
                     c = coll.compare(sortTitle(a), sortTitle(b));
                     break;
                 }
-                case 2: { // 难度
-                    int da = a.diffUnknown ? 99 : Math.max(0, Math.min(4, a.difficulty));
-                    int db = b.diffUnknown ? 99 : Math.max(0, Math.min(4, b.difficulty));
+                case 2: {
+                    int da=supportsCamera(a.ref)?0:1;
+                    int db=supportsCamera(b.ref)?0:1;
                     if (da != db) return rev ? Integer.compare(db, da) : Integer.compare(da, db);
                     c = coll.compare(sortTitle(a), sortTitle(b));
                     break;
@@ -16286,31 +18353,7 @@ public final class MainActivity extends Activity {
         return new android.graphics.drawable.BitmapDrawable(getResources(), out);
     }
 
-    /** ★用户12-11定稿：难度 0~4 的单字标（乐/易/劲/燃/极），配色见 difficultyBadgeColor，未知=?灰。 */
-    private static String difficultyBadgeChar(Song s) {
-        if (s == null || s.diffUnknown) return "?";
-        switch (s.difficulty) {
-            case 0: return "乐";
-            case 1: return "易";
-            case 2: return "劲";
-            case 3: return "燃";
-            case 4: return "极";
-            default: return "?";
-        }
-    }
 
-    private static int difficultyBadgeColor(Song s) {
-        if (s == null || s.diffUnknown) return 0xFF8C9096; // 未知：中性灰
-        // ★用户12-11定稿：同明度、低饱和的和谐五色（琥珀→灰绿→钢蓝→灰紫→酒红），统一白字
-        switch (s.difficulty) {
-            case 0: return 0xFFBE8A33; // 乐：琥珀
-            case 1: return 0xFF5B9C6E; // 易：灰绿
-            case 2: return 0xFF4E7FB8; // 劲：钢蓝
-            case 3: return 0xFF8A5BA8; // 燃：灰紫
-            case 4: return 0xFFB74A5B; // 极：酒红
-            default: return 0xFF8C9096;
-        }
-    }
 
     private final Bitmap[] sweatBatteryCache = new Bitmap[5];
 
@@ -16354,7 +18397,7 @@ public final class MainActivity extends Activity {
         switch (songSortMode()) {
             case 0: return groupDisplay(s, 0); // 版本：originalName（versions.json 名称），无则编号
             case 1: return s.groupSeg != null ? s.groupSeg : nameGroupKey(s); // 名称：数字 / A-Z
-            case 2: return s.diffUnknown ? "未知" : difficultyBadgeChar(s);
+            case 2: return supportsCamera(s.ref)?"支持摄像头":"不支持摄像头";
             case 3: return (s.coaches <= 0 ? "未知" : s.coaches + "人");
             case 5: return s.sweatUnknown ? "未知强度" : SWEAT_LABELS[Math.max(0, Math.min(3, s.sweat))];
             default: return "";
@@ -16375,17 +18418,19 @@ public final class MainActivity extends Activity {
         if (roomOnSongs && roomClient != null && roomClient.isInRoom() && !roomClient.isHost) {
             if (songSortTitleView != null) {
                 String hn = roomHostNick();
-                songSortTitleView.setText("房主" + (hn.isEmpty() ? " " : " " + hn + " ") + "正在选歌");
+                songSortTitleView.setText(tr("房主") + (hn.isEmpty() ? " " : " " + hn + " ") + tr("正在选歌"));
             }
             return;
         }
         if (isSongGridPage() && songSortTitleView != null) {
             int mode = songSortMode();
-            String head = mode >= 0 && mode < SORT_MODE_NAMES.length ? SORT_MODE_NAMES[mode] : "";
+            String head = mode >= 0 && mode < SORT_MODE_NAMES.length ? tr(SORT_MODE_NAMES[mode]) : "";
             Song s = (songSortVisible != null && cursorPos >= 0 && cursorPos < songSortVisible.size())
                     ? songSortVisible.get(cursorPos) : null;
             String seg = sortSegment(s);
-            songSortTitleView.setText(seg.isEmpty() ? head : (head + "：" + seg));
+            if(mode==3&&seg.matches("[0-9]+人"))seg=formatLine(tr("{0}人"),seg.substring(0,seg.length()-1));
+            else if(mode!=0)seg=tr(seg);
+            songSortTitleView.setText(seg.isEmpty()?head:head+" · "+seg);
         }
     }
 
@@ -16393,6 +18438,7 @@ public final class MainActivity extends Activity {
         ArrayList<Song> out = new ArrayList<>();
         if (refs == null) return out;
         for (SongRef r : refs) {
+            if(cameraSessionToken!=0&&!supportsCamera(r))continue;
             Song s = new Song();
             s.ref = r;
             if (r.fromIndex) {
@@ -16419,7 +18465,15 @@ public final class MainActivity extends Activity {
 
     /** 0.1007：把增量扫描放到独立后台线程，不占启动 work 线程、不阻塞歌单显示。 */
     private void startExtraImportAsync(Runnable job) {
-        new Thread(() -> { try { job.run(); } catch (Exception ignored) {} }, "extra-import").start();
+        new Thread(() -> {
+            try { job.run(); }
+            catch (Exception ignored) {}
+            finally {
+                ui.post(() -> {
+                    if (atHome && !homeHeroChosen) loadHeroArt(0);
+                });
+            }
+        }, "extra-import").start();
     }
     /** 导入完成后用当前 allRefs 重建歌曲页（保持来源标签；仅当用户仍在歌曲列表时刷新，避免打断其它页）。 */
     private void refreshCurrentSongList() {
@@ -16433,13 +18487,13 @@ public final class MainActivity extends Activity {
     /** 导入进度：整段替换右上角文字为"发现新文件 正在导入 x/y"（★用户0.1007定稿）。 */
     private void updateSongCountProgress(final int cur, final int total) {
         ui.post(() -> {
-            if (songCountView != null) songCountView.setText("发现新文件 正在导入 " + cur + "/" + total);
+            if (songCountView != null) songCountView.setText(tr("发现新文件 正在导入 ") + cur + "/" + total);
         });
     }
     /** 导入完成：显示新的歌曲总数。 */
     private void finishSongCount(final int newCount) {
         ui.post(() -> {
-            if (songCountView != null) songCountView.setText("当前有 " + newCount + " 首歌曲");
+            if (songCountView != null) songCountView.setText(formatLine(tr("当前有 {0} 首歌曲"),newCount));
         });
     }
 
@@ -16449,6 +18503,17 @@ public final class MainActivity extends Activity {
 
     /** shuffle=true 导航点进“歌曲”页时随机打乱顺序；不碰 allRefs/磁盘/SMB，只打乱内存展示数组。 */
     private void showSongs(ArrayList<SongRef> refs, String label, boolean shuffle) {
+        if (phoneNeedsExternalDisplay()) {
+            currentRefs = refs;
+            currentLabel = label;
+            if (label != null && !label.isEmpty()) fullLabel = label;
+            allRefs = refs;
+            // First-time scans still update the same library, even while the phone dashboard is open.
+            if (startupHomePending) startupHomePending = false;
+            preferredHome();
+            return;
+        }
+        if (castPresentation != null && castSettingsOpen) showCastCenter();
         fromRankChallenge = false; // ★普通进歌曲页兜底清除一键挑战来源标记
         stopPlayback();
         atHome = false;
@@ -16483,9 +18548,11 @@ public final class MainActivity extends Activity {
         }
         // 点击取 shownAdapter 那份，标题/滚动也基于同一份，绝不重新构造列表。
         songSortVisible = adapter.songs;
-        GridView grid = new GridView(this);
+        GridView grid=castPresentation!=null&&!castSettingsOpen?new CastSongGrid():new GridView(this);
+        if(android.os.Build.VERSION.SDK_INT>=26)grid.setDefaultFocusHighlightEnabled(false);
         songGridView = grid;
         final String posKey = inFavorites ? "favorites" : (label != null ? label : "songs");
+        if(grid instanceof CastSongGrid)((CastSongGrid)grid).pageKey=posKey;
         // ★用户定稿(12-06)：歌曲页/收藏页一行四首（等比缩小列宽），列表一级版本入口仍三首。
         grid.setNumColumns(4);
         grid.setColumnWidth(dp(220));
@@ -16521,7 +18588,7 @@ public final class MainActivity extends Activity {
                 } else {
                     // ★玩家在歌曲页点确定无效（只能看歌，不能选歌）
                     // ★12-12 18:45：玩家按确认给明确提示（手柄/手机虚拟键/遥控器物理确认键都能触发）
-                    Toast.makeText(this, "只有房主可以选择歌曲", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, tr("只有房主可以选择歌曲"), Toast.LENGTH_SHORT).show();
                 }
                 return;
             }
@@ -16529,6 +18596,7 @@ public final class MainActivity extends Activity {
         });
         grid.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if(grid instanceof CastSongGrid && ((CastSongGrid)grid).cursor>=0 && ((CastSongGrid)grid).cursor!=position)return;
                 lastPositions.put(posKey, position);
                 // ★标题跟随光标所在歌曲：position 即光标选中项，光标到哪首就显示那首的分组。
                 refreshSongSortTitle(position);
@@ -16545,12 +18613,13 @@ public final class MainActivity extends Activity {
 
         if (refs.isEmpty()) {
             status.setVisibility(View.VISIBLE);
-            status.setText("没有找到 IPK 歌曲包。");
+            status.setText(tr("没有找到 IPK 歌曲包。"));
             return;
         }
         ensureBgm(); // 已在播就不重启；播放歌曲暂停后返回这里会恢复
         // 所有返回路径都恢复该列表上次的光标位置，不再统一从头开始。
         int saved = lastPositions.containsKey(posKey) ? lastPositions.get(posKey) : 0;
+        final boolean returningFromPlay=restorePlayPos;
         final int restore = (restorePlayPos && playReturnSource == 1 && playReturnPos >= 0)
                 ? Math.min(playReturnPos, Math.max(0, adapter.getCount() - 1))
                 : Math.min(saved, Math.max(0, adapter.getCount() - 1));
@@ -16558,6 +18627,11 @@ public final class MainActivity extends Activity {
         grid.requestFocus();
         grid.setSelection(restore);
         grid.post(() -> {
+            if(grid!=songGridView||!grid.isAttachedToWindow())return;
+            if(grid instanceof CastSongGrid){
+                View current=playerFocus();
+                if(((CastSongGrid)grid).navigated || (current!=null&&current!=grid&&grid.hasFocus()==false))return;
+            }
             grid.requestFocus();
             grid.setSelection(restore);
             // ★标题跟随光标：用归位后的真实选中项，别用可见首行。
@@ -16573,6 +18647,13 @@ public final class MainActivity extends Activity {
             };
             paintSel.run();
             grid.post(paintSel);
+            if(returningFromPlay&&!(grid instanceof CastSongGrid))grid.postOnAnimation(()->{
+                if(!grid.isAttachedToWindow()||!grid.hasWindowFocus())return;
+                if(grid.isInTouchMode()||grid.getSelectedItemPosition()<0){
+                    grid.requestFocusFromTouch();grid.requestFocus();grid.setSelection(restore);
+                }
+                grid.invalidate();
+            });
         });
         fitSongGridThreeRows(grid, adapter); // 一屏正好 3 行均分（歌曲页/收藏页共用本方法）
         // ★用户12-07：进入歌曲页拉公开挑战，刷新PK火焰标志（封面卡+顶部栏）。
@@ -16597,7 +18678,7 @@ public final class MainActivity extends Activity {
     private void releaseSongCover(Song s) {
         if (s == null) return;
         coverLru.remove(s);
-        s.cover = null;
+        s.cover = null;s.fadeStart=-1;
         s.coverLoading = false;                   // 允许滚回视野后重新加载
     }
 
@@ -16629,14 +18710,104 @@ public final class MainActivity extends Activity {
     }
 
     /** 索引封面：优先读 list/covers/NNNN.jpg 小图；没有则回退从 IPK 读封面。 */
+    // 只在主线程调度，读文件与解码仍在工作线程。首批两张，按实际帧间隔调节。
+    private final java.util.WeakHashMap<ImageView,Song> visibleArt=new java.util.WeakHashMap<>();
+    private final java.util.ArrayDeque<Runnable> waitingArt=new java.util.ArrayDeque<>();
+    private int activeCovers,coverLimit=2,goodFrames,coverPeak;
+    private long lastFrameNs,coverStarted;
+    private boolean coverFrame;
+    private void queueCover(Runnable job){
+        waitingArt.addLast(job);scheduleCovers();
+    }
+    private void scheduleCovers(){
+        if(coverFrame||isDestroyed()||work.isShutdown())return;
+        if(waitingArt.isEmpty()&&activeCovers==0){
+            if(coverStarted!=0)Log.i("DTV-Art","batchMs="+(android.os.SystemClock.uptimeMillis()-coverStarted)+" peak="+coverPeak+" next="+coverLimit);
+            coverStarted=lastFrameNs=0;coverPeak=0;return;
+        }
+        if(coverStarted==0)coverStarted=android.os.SystemClock.uptimeMillis();
+        coverFrame=true;
+        android.view.Choreographer.getInstance().postFrameCallback(ns->{
+            coverFrame=false;
+            if(isDestroyed()||work.isShutdown())return;
+            if(lastFrameNs>0){
+                long gap=ns-lastFrameNs;
+                float hz=getWindowManager().getDefaultDisplay().getRefreshRate();
+                long limit=(long)(1550000000d/Math.max(24f,hz));
+                if(gap>limit){coverLimit=Math.max(1,coverLimit/2);goodFrames=0;}
+                else if(++goodFrames>=8){goodFrames=0;if(!waitingArt.isEmpty()&&coverLimit<6)coverLimit++;}
+            }
+            lastFrameNs=ns;
+            while(activeCovers<coverLimit&&!waitingArt.isEmpty()){
+                activeCovers++;coverPeak=Math.max(coverPeak,activeCovers);work.execute(waitingArt.removeFirst());
+            }
+            if(!waitingArt.isEmpty())scheduleCovers();
+        });
+    }
+    private void publishCover(Song song,Bitmap bitmap){
+        for(java.util.Map.Entry<ImageView,Song> e:visibleArt.entrySet()){
+            ImageView iv=e.getKey();
+            if(e.getValue()!=song||iv==null||!iv.isAttachedToWindow())continue;
+            if(song.fadeStart<0)song.fadeStart=android.os.SystemClock.uptimeMillis();
+            iv.setImageBitmap(bitmap);iv.setAlpha(0f);
+            iv.animate().alpha(1f).setDuration(350).start();
+            View badge=((ViewGroup)iv.getParent()).findViewWithTag("coverBadge");
+            if(badge!=null)badge.animate().alpha(1f).setDuration(350).start();
+        }
+    }
+    private String songFolderCoverName(SongRef ref,boolean thumbnail){
+        String name=songFileName(ref);
+        int extension=name.lastIndexOf('.');
+        if(extension<1)return "";
+        String base=name.substring(0,extension).replaceFirst("(?i)(?:_c)?_[0-9]{3,4}$|_c$","");
+        return base+(thumbnail?"_list.jpg":".png");
+    }
+
+    private Bitmap readSongFolderCover(SongRef ref,boolean thumbnail){
+        String file=songFolderCoverName(ref,thumbnail);
+        if(file.isEmpty())return null;
+        try{
+            if(ref.smb!=null){
+                SmbFile parent=new SmbFile(ref.smb.getParent(),ref.smb.getContext());
+                SmbFile image=new SmbFile(parent,"covers/"+file);
+                try(InputStream input=image.getInputStream()){return BitmapFactory.decodeStream(input);}
+            }
+            if(ref.localFile!=null){
+                File image=new File(ref.localFile.getParentFile(),"covers/"+file);
+                return image.isFile()?BitmapFactory.decodeFile(image.getPath()):null;
+            }
+        }catch(Exception ignored){}
+        return null;
+    }
+
+    private void saveSongFolderCover(SongRef ref,boolean thumbnail,Bitmap bitmap){
+        String file=songFolderCoverName(ref,thumbnail);
+        if(file.isEmpty())return;
+        Bitmap.CompressFormat format=thumbnail?Bitmap.CompressFormat.JPEG:Bitmap.CompressFormat.PNG;
+        try{
+            if(ref.smb!=null){
+                SmbFile parent=new SmbFile(ref.smb.getParent(),ref.smb.getContext());
+                SmbFile dir=new SmbFile(parent,"covers/");
+                if(!dir.exists())dir.mkdirs();
+                SmbFile image=new SmbFile(dir,file);
+                if(!image.exists())try(java.io.OutputStream out=image.getOutputStream()){bitmap.compress(format,86,out);}
+            }else if(ref.localFile!=null){
+                File dir=new File(ref.localFile.getParentFile(),"covers");
+                if(!dir.isDirectory()&&!dir.mkdirs()&&!dir.isDirectory())return;
+                File image=new File(dir,file);
+                if(!image.exists())try(java.io.OutputStream out=new FileOutputStream(image)){bitmap.compress(format,86,out);}
+            }
+        }catch(Exception failure){Log.w(TAG,"Cannot save song cover "+file,failure);}
+    }
+
     private void requestIndexCover(final Song s) {
-        if (s.cover != null || s.coverLoading) return;
+        if (s.cover != null || s.coverLoading || android.os.SystemClock.uptimeMillis()<s.retryCoverAfter) return;
         s.coverLoading = true;
-        work.execute(() -> {
-            Bitmap bmp = null;
+        queueCover(()->{
+            Bitmap bmp = readSongFolderCover(s.ref,true);
             String coverRel = s.ref.idxCover;
             // 1) 索引里带了封面路径：读小图，不打开 IPK（最快）
-            if (coverRel != null && !coverRel.isEmpty()) {
+            if (bmp == null && coverRel != null && !coverRel.isEmpty()) {
                 try {
                     byte[] bytes = null;
                     if (localRoot != null) {
@@ -16661,10 +18832,12 @@ public final class MainActivity extends Activity {
             if (bmp == null) {
                 Ipk ipk = null;
                 try {
-                    ipk = open(s.ref);
-                    Bitmap raw = cover(ipk, s.ref);
+                    Bitmap raw = readSongFolderCover(s.ref,false);
+                    if(raw==null){ipk=open(s.ref);raw=cover(ipk,s.ref);}
+                    if(raw!=null)saveSongFolderCover(s.ref,false,raw);
                     if (raw != null) {
                         Bitmap scaled = Bitmap.createScaledBitmap(raw, 320, 160, true);
+                        saveSongFolderCover(s.ref,true,scaled);
                         if (scaled != raw) raw.recycle();
                         bmp = scaled.copy(Bitmap.Config.RGB_565, false);
                         scaled.recycle();
@@ -16677,12 +18850,12 @@ public final class MainActivity extends Activity {
             }
             final Bitmap fb = bmp;
             ui.post(() -> {
+                if(fb==null)s.retryCoverAfter=android.os.SystemClock.uptimeMillis()+30000L;
                 s.cover = fb;
                 s.coverLoading = false;
                 if (fb != null) touchCover(s); // 登记进封面 LRU，超限淘汰滚出视野最久的
-                if (adapter != null) adapter.notifyDataSetChanged();
-                if (searchAdapter != null) searchAdapter.notifyDataSetChanged();
-                for (SongAdapter a : listGroupAdapters) a.notifyDataSetChanged();
+                if(fb!=null)publishCover(s,fb);
+                activeCovers--;scheduleCovers();
             });
         });
     }
@@ -16693,10 +18866,12 @@ public final class MainActivity extends Activity {
      */
     private void requestIcon(final String rel) { requestIcon(rel, null); }
 
-    /** fallback：主图加载失败/不存在时改用的相对路径（如版本 logo 回退 jd.png）。 */
+    /** fallback：主图加载失败/不存在时改用的相对路径（如版本 logo 回退 dtv.png）。 */
     private void requestIcon(final String rel, final String fallback) {
+        if(work.isShutdown()||isDestroyed())return;
         if (rel == null || rel.isEmpty()) return;
         if (iconCache.containsKey(rel) || iconLoading.contains(rel)) return;
+        Long wait=iconRetry.get(rel);if(wait!=null&&wait>android.os.SystemClock.uptimeMillis())return;
         iconLoading.add(rel);
         work.execute(() -> {
             Bitmap bmp = readIcon(rel);
@@ -16704,14 +18879,25 @@ public final class MainActivity extends Activity {
             final Bitmap fb = bmp;
             ui.post(() -> {
                 iconLoading.remove(rel);
+                if(fb==null){iconRetry.put(rel,android.os.SystemClock.uptimeMillis()+30000L);return;}
+                iconRetry.remove(rel);
                 if (fb != null) iconCache.put(rel, fb); // 回退图也缓存到主 key 下，避免反复尝试
-                refreshAllAdapters();
+                if(!rel.startsWith("skin/")||!active){ui.removeCallbacks(refreshArtIcons);ui.postDelayed(refreshArtIcons,100);}
             });
         });
     }
 
     /** 同步读一张图标（相对根路径），失败返回 null。 */
     private Bitmap readIcon(String rel) {
+        if(webdavCfg!=null&&rel!=null&&(rel.startsWith("skin/")||rel.startsWith("list/"))){
+            if("list/verlogo/dtv.png".equals(rel)&&homeFeed.logo()!=null)return homeFeed.logo();
+            try{
+                byte[] data=webdavCfg.readSmall(rel);
+                if(data!=null&&data.length>0)return BitmapFactory.decodeByteArray(data,0,data.length);
+            }catch(Exception e){Log.i(TAG,"WebDAV image unavailable: "+e.getClass().getSimpleName());}
+            return null;
+        }
+        if("list/verlogo/dtv.png".equals(rel)&&homeFeed.logo()!=null)return homeFeed.logo();
         try {
             byte[] bytes = null;
             if (localRoot != null) {
@@ -16786,6 +18972,7 @@ public final class MainActivity extends Activity {
     }
 
     /** 图标/封面异步到位后刷新所有可见列表。 */
+    private final Runnable refreshArtIcons=this::refreshAllAdapters;
     private void refreshAllAdapters() {
         if (adapter != null) adapter.notifyDataSetChanged();
         if (searchAdapter != null) searchAdapter.notifyDataSetChanged();
@@ -16795,9 +18982,9 @@ public final class MainActivity extends Activity {
         if (timeline != null) timeline.invalidate();
     }
 
-    /** 版本 logo 相对路径：优先按原始版本编号，找不到用通用 jd.png（由加载处回退）。 */
+    /** 版本 logo 相对路径：优先按原始版本编号，找不到用通用 dtv.png（由加载处回退）。 */
     private static String verLogoRel(int original) {
-        if (original <= 0) return "list/verlogo/jd.png";
+        if (original <= 0) return "list/verlogo/dtv.png";
         return "list/verlogo/" + original + ".png";
     }
 
@@ -16822,6 +19009,24 @@ public final class MainActivity extends Activity {
         return m.get(name);
     }
     private Uri currentTreeUri;
+
+    private Bitmap gridLogo,gridLogoSource,bundledLogo;
+    private Bitmap gridPlaceholderLogo(){
+        Bitmap candidate=iconCache.get("list/verlogo/dtv.png");
+        if(candidate==null||candidate.isRecycled()){
+            if(bundledLogo==null){
+                BitmapFactory.Options opts=new BitmapFactory.Options();opts.inSampleSize=2;
+                bundledLogo=BitmapFactory.decodeResource(getResources(),R.drawable.dtv_default,opts);
+                requestIcon("list/verlogo/dtv.png",null);
+            }
+            candidate=bundledLogo;
+        }
+        if(gridLogoSource!=candidate){
+            gridLogoSource=candidate;
+            gridLogo=candidate==unknownVersionLogo?candidate:addShadowToLogo(candidate);
+        }
+        return gridLogo;
+    }
 
     private class SongAdapter extends BaseAdapter {
         final ArrayList<Song> songs;
@@ -16952,21 +19157,40 @@ public final class MainActivity extends Activity {
             };
             ImageView iv = new ImageView(MainActivity.this);
             iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            iv.setBackgroundColor(theme.cSide);
-            if (s.cover != null) {
-                iv.setImageBitmap(s.cover);
-                touchCover(s); // UI 线程：卡片进入视野即登记，滚出视野最久的封面优先淘汰
+            // 以歌曲为单位计时，列表重绑时接着播放，不重复从透明开始。
+            final long fadeMs=350L,now=android.os.SystemClock.uptimeMillis();
+            Bitmap cover=s.cover;
+            if(cover==null&&s.ref.fromIndex)visibleArt.put(iv,s);
+            if(cover!=null&&s.fadeStart<0)s.fadeStart=now;
+            long elapsed=cover==null?0:Math.max(0,now-s.fadeStart);
+            if(cover==null||elapsed<fadeMs){
+                coverBox.setBackgroundColor(s.coverColor);
+                ImageView fallback=new ImageView(MainActivity.this);
+                fallback.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                fallback.setImageBitmap(gridPlaceholderLogo());
+                FrameLayout.LayoutParams logoLp=new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER);
+                logoLp.setMargins(dp(26),dp(15),dp(26),dp(15));coverBox.addView(fallback,logoLp);
+            }
+            if(cover!=null){
+                iv.setImageBitmap(cover);
+                touchCover(s);
+                if(elapsed<fadeMs){
+                    iv.setAlpha(elapsed/(float)fadeMs);
+                    iv.animate().alpha(1f).setDuration(fadeMs-elapsed)
+                        .setInterpolator(new android.view.animation.LinearInterpolator()).start();
+                }
             }
             coverBox.addView(iv, new FrameLayout.LayoutParams(-1, -1));
             // 只缩放封面图片本身；版本 logo / 难度 / 人数是 coverBox 的兄弟 View，保持不动。
             beatTarget[0] = iv;
 
-            // 左上角：原始版本 logo（list/verlogo/<版本>.png，缺失回退 jd.png）
+            // 左上角：原始版本 logo（list/verlogo/<版本>.png，缺失回退 dtv.png）
             String verRel = verLogoRel(s.original);
             Bitmap verBmp = iconCache.get(verRel);
-            if (verBmp == null) requestIcon(verRel, "list/verlogo/jd.png");
+            if (verBmp == null) requestIcon(verRel, "list/verlogo/dtv.png");
             if (verBmp != null) {
                 ImageView badge = new ImageView(MainActivity.this);
+                badge.setTag("coverBadge");if(cover==null)badge.setAlpha(0f);
                 badge.setScaleType(ImageView.ScaleType.FIT_START);
                 badge.setImageDrawable(shadowDrawable(verBmp));
                 // ★用户定稿(12-06 02:58)：版本标以 2024 图(200×59)的显示尺寸为上限框——
@@ -16996,27 +19220,35 @@ public final class MainActivity extends Activity {
             sweatLp.topMargin = 0;   // 位图内已有 4dp 留白，视觉边距即 4dp
             sweatLp.rightMargin = 0; // 与圆球同一水平轴
             coverBox.addView(sweatIv, sweatLp);
-            // 右上角左侧：难度圆球（0=乐，1=易，2=劲，3=燃，4=极；未知=?），与电池同高 24dp
-            TextView diffBall = new TextView(MainActivity.this);
-            android.graphics.drawable.GradientDrawable diffBg = new android.graphics.drawable.GradientDrawable();
-            diffBg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
-            int diffColor = difficultyBadgeColor(s);
-            diffBg.setColor(diffColor);
-            diffBall.setBackground(diffBg);
-            diffBall.setText(difficultyBadgeChar(s));
-            diffBall.setTextColor(0xFFFFFFFF);
-            diffBall.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 13f);
-            diffBall.setTypeface(null, android.graphics.Typeface.BOLD);
-            diffBall.setGravity(Gravity.CENTER);
-            diffBall.setIncludeFontPadding(false);
-            diffBall.setElevation(dp(3));
-            diffBall.setTranslationZ(dp(1));
-            int ds = dp(24);
-            FrameLayout.LayoutParams ballLp = new FrameLayout.LayoutParams(ds, ds,
-                    Gravity.TOP | Gravity.END);
-            ballLp.topMargin = dp(4); // 与电池内容顶对齐
-            ballLp.rightMargin = sweatW - dp(2); // 电池视图含4dp内边距，留2dp间隙
-            coverBox.addView(diffBall, ballLp);
+            if(supportsCamera(s.ref)){
+                View camera=new View(MainActivity.this){
+                    private final Paint pen=new Paint(Paint.ANTI_ALIAS_FLAG);
+                    @Override protected void onDraw(Canvas canvas){
+                        canvas.save();
+                        canvas.scale(getWidth()/24f,getHeight()/24f);
+                        android.graphics.Path shape=new android.graphics.Path();
+                        shape.addRoundRect(2,5,15,19,2,2,android.graphics.Path.Direction.CW);
+                        shape.moveTo(15,9);shape.lineTo(22,5);shape.lineTo(22,19);shape.lineTo(15,15);shape.close();
+                        pen.setColor(0x80000000);pen.setStyle(Paint.Style.STROKE);pen.setStrokeWidth(4);pen.setStrokeJoin(Paint.Join.ROUND);canvas.drawPath(shape,pen);
+                        pen.setColor(Color.WHITE);pen.setStyle(Paint.Style.FILL);canvas.drawPath(shape,pen);
+                        canvas.restore();
+                    }
+                };
+                FrameLayout.LayoutParams cameraLp=new FrameLayout.LayoutParams(dp(24),dp(24),Gravity.TOP|Gravity.END);
+                cameraLp.topMargin=dp(4);cameraLp.rightMargin=sweatW+dp(2);
+                coverBox.addView(camera,cameraLp);
+            }
+            String clarity=resolutionBadge(s.ref);
+            if(!clarity.trim().isEmpty()){
+                TextView quality=text(clarity,11);
+                quality.setText(clarity);quality.setTextColor(Color.WHITE);
+                quality.setGravity(Gravity.CENTER);quality.setTypeface(null,android.graphics.Typeface.BOLD);
+                quality.setPadding(dp(5),dp(2),dp(5),dp(2));
+                quality.setBackground(menuSurface(0x80000000,Color.TRANSPARENT));
+                FrameLayout.LayoutParams qualityLp=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.END);
+                qualityLp.rightMargin=dp(4);qualityLp.bottomMargin=dp(4);
+                coverBox.addView(quality,qualityLp);
+            }
             // 左下角：人数图标（当前主题 pN.png，N=舞者数）
             if (s.coaches > 0) {
                 String coachRel = themeDirRel() + "p" + Math.min(s.coaches, 6) + ".png";
@@ -17145,8 +19377,72 @@ public final class MainActivity extends Activity {
         return ipk.find(suffix);
     }
 
+    private MusicTimeline readMusicTimeline(Ipk ipk, SongRef ref, boolean forPlayback) throws IOException {
+        String path = MusicTimeline.SUFFIX;
+        try {
+            Ipk.Entry timeline = entry(ipk, ref, path);
+            path = timeline.path;
+            byte[] data = ipk.read(timeline, 4_000_000);
+            MusicTimeline timing = MusicTimeline.read(data);
+            if (forPlayback && timing.inferredOffset) {
+                Log.w(TAG, "音乐时间轴缺少明确偏移，按倒数节拍估算：" + ref.name + " / " + path);
+            }
+            return timing;
+        } catch (Exception e) {
+            String message = "音乐时间轴读取失败：" + ref.name + " / " + path + " · " + e.getMessage();
+            Log.w(TAG, message, e);
+            throw new IOException(message, e);
+        }
+    }
+
     private JSONObject json(Ipk ipk, SongRef ref, String suffix) throws Exception {
-        return new JSONObject(new String(ipk.read(entry(ipk, ref, suffix), 4_000_000), StandardCharsets.UTF_8));
+        byte[] bytes = ipk.read(entry(ipk, ref, suffix), 4_000_000);
+        try { return new JSONObject(new String(bytes, StandardCharsets.UTF_8)); }
+        catch (org.json.JSONException e) {
+            if ("songdesc.tpl.ckd".equals(suffix)) return binarySongDescription(bytes);
+            if (".dtape.ckd".equals(suffix)) return BinaryCkd.timeline(bytes,false);
+            if (".ktape.ckd".equals(suffix)) return BinaryCkd.timeline(bytes,true);
+            throw e;
+        }
+    }
+
+    private static String readSongString(java.nio.ByteBuffer buffer) throws IOException {
+        int length = buffer.getInt();
+        if (length < 0 || length > 65536 || length > buffer.remaining()) throw new IOException("Invalid song description string");
+        byte[] bytes = new byte[length];
+        buffer.get(bytes);
+        return new String(bytes, StandardCharsets.UTF_8);
+    }
+
+    private JSONObject binarySongDescription(byte[] bytes) throws Exception {
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.BIG_ENDIAN);
+        if (bytes.length < 60 || b.getInt(8) != 0x1b857bce || b.getInt(48) != 0x8ac2b5c6)
+            throw new IOException("Unsupported binary song description");
+        b.position(56);
+        JSONObject c = new JSONObject();
+        c.put("__class", "JD_SongDescTemplate");
+        c.put("MapName", readSongString(b));
+        c.put("JDVersion", b.getInt());
+        c.put("OriginalJDVersion", b.getInt());
+        b.getInt();
+        c.put("Artist", readSongString(b));
+        c.put("DancerName", readSongString(b));
+        c.put("Title", readSongString(b));
+        c.put("Credits", readSongString(b));
+        int phoneImages = b.getInt();
+        if (phoneImages < 0 || phoneImages > 32) throw new IOException("Invalid song image count");
+        for (int i = 0; i < phoneImages; i++) {
+            b.getInt();
+            readSongString(b);
+            readSongString(b);
+            b.getInt();
+            b.getInt();
+        }
+        c.put("NumCoach", b.getInt());
+        c.put("MainCoach", b.getInt());
+        c.put("Difficulty", b.getInt());
+        c.put("SweatDifficulty", b.getInt());
+        return new JSONObject().put("COMPONENTS", new JSONArray().put(c));
     }
 
     // 图片条目兼容解码：PC 端预处理过的包里，图片条目虽仍叫 .tga.ckd，但内容已换成 PNG。
@@ -17166,6 +19462,48 @@ public final class MainActivity extends Activity {
             return BitmapFactory.decodeByteArray(data, 0, data.length, o);
         }
         return Xtx.decode(data, thumbnail);
+    }
+
+    private Bitmap readSelectArt(Ipk ipk, SongRef ref, String suffix, int limit) {
+        return readSelectArt(ipk, ref, suffix, limit, Integer.MAX_VALUE, 0, 4_000_000);
+    }
+
+    private Bitmap readSelectArt(Ipk ipk, SongRef ref, String suffix, int limit,
+                                 int maxPixels, int fallbackPixels, int maxBytes) {
+        try {
+            byte[] data = ipk.read(entry(ipk, ref, suffix), maxBytes);
+            try {
+                return decodeSelectArt(data, limit, maxPixels);
+            } catch (OutOfMemoryError e) {
+                if (fallbackPixels <= 0 || fallbackPixels >= maxPixels) throw e;
+                Log.w(TAG, "选角图片改用低内存档： " + suffix);
+                return decodeSelectArt(data, limit, fallbackPixels);
+            }
+        } catch (OutOfMemoryError e) {
+            Log.w(TAG, "选角图片内存不足，跳过 " + ref.name + " / " + suffix, e);
+            return null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static Bitmap decodeSelectArt(byte[] data, int limit, int maxPixels) throws IOException {
+        if (data.length >= 8 && (data[0] & 0xff) == 0x89
+                && data[1] == 0x50 && data[2] == 0x4e && data[3] == 0x47) {
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            options.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(data, 0, data.length, options);
+            int edge = Math.max(options.outWidth, options.outHeight);
+            options.inSampleSize = 1;
+            while ((edge + options.inSampleSize - 1L) / options.inSampleSize > limit
+                    || ((options.outWidth + options.inSampleSize - 1L) / options.inSampleSize)
+                    * ((options.outHeight + options.inSampleSize - 1L) / options.inSampleSize) > maxPixels) {
+                options.inSampleSize *= 2;
+            }
+            options.inJustDecodeBounds = false;
+            return BitmapFactory.decodeByteArray(data, 0, data.length, options);
+        }
+        return Xtx.decode(data, false, limit, maxPixels);
     }
 
     private Bitmap cover(Ipk ipk, SongRef ref) {
@@ -17245,7 +19583,7 @@ public final class MainActivity extends Activity {
         enjoySelected = true;
         enjoyMode = true;
         quickPlayMode = false;
-        Toast.makeText(this, "手柄未连接，已启用视听模式", Toast.LENGTH_LONG).show();
+        Toast.makeText(this, tr("手柄未连接，已启用视听模式"), Toast.LENGTH_LONG).show();
         ArrayList<SongRef> pool = randomPoolRefs(); // ★全曲随机仅限当前列表
         if (pool == null || pool.isEmpty()) { returnToSongs(); return true; }
         quickLastIndex = pickRandomIndex(pool.size(), quickLastIndex);
@@ -17268,7 +19606,7 @@ public final class MainActivity extends Activity {
     private void quickRandomPlay() {
         ArrayList<SongRef> pool = (allRefs != null && !allRefs.isEmpty()) ? allRefs : currentRefs;
         if (pool == null || pool.isEmpty()) {
-            Toast.makeText(this, "没有可播放的歌曲", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("没有可播放的歌曲"), Toast.LENGTH_SHORT).show();
             return;
         }
         fromQuickNav = true; // ★快速入口无列表页：本次流程返回时回首页
@@ -17362,6 +19700,8 @@ public final class MainActivity extends Activity {
     }
 
     private void onRemoteKey(String src, int pid, int kc, int action) {
+        if (phoneHomeOpen && castPresentation==null) return;
+        if (castSettingsOpen && !inPadKeyMap && (motion == null || !motion.isLearning())) return;
         // ★抬起(0)：只停止长按连发（手机/手柄松手）。功能键抬起不做任何动作——切排序在按下时立即执行。
         if (action == 0) {
             stopLongPressNav();
@@ -17390,14 +19730,14 @@ public final class MainActivity extends Activity {
             int act = padKeyAction; padKeyAction = -1;
             padKeyLastBound = act;   // ★焦点回位：记住刚绑定的动作
             ui.post(() -> { if (inPadKeyMap) openPadKeyMap(padKeyTargetKey); });
-            Toast.makeText(this, "已绑定「" + PadPrefs.ACT_NAMES[act] + "」→ " + PadPrefs.keyName(kc), Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("已绑定「") + PadPrefs.ACT_NAMES[act] + "」→ " + PadPrefs.keyName(kc), Toast.LENGTH_SHORT).show();
             return;
         }
         // ① -旧：全局学习（体感设置·按键设置页）
         if (motion != null && motion.isLearning()) {
             boolean ok = motion.learnAny(kc);
             ui.post(this::keyMapScreen);
-            Toast.makeText(this, ok ? ("已绑定 " + MotionController.keyName(kc)) : "已取消", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, ok ? (tr("已绑定 ") + MotionController.keyName(kc)) : tr("已取消"), Toast.LENGTH_SHORT).show();
             return;
         }
         // 自定义「换玩家档案」虚拟键(1000)：仅选角页生效；已按 OK 认领角色的玩家也可换卡（只换名牌卡）。
@@ -17590,7 +19930,7 @@ public final class MainActivity extends Activity {
                         // 用户规则：名牌没按 OK 认领的玩家，不能按确认键直接开跳，必须先认领。
                         // 拦回选人行，让该手柄先按 OK 选择人物。
                         selRow = 0; refreshSelFocus();
-                        Toast.makeText(this, "请先按[确认]选择人物", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(this, tr("请先按[确认]选择人物"), Toast.LENGTH_SHORT).show();
                     }
                     return;
                 }
@@ -17645,7 +19985,7 @@ public final class MainActivity extends Activity {
             exitSelectScreen();                  // 无人认领：退出选角页
         } else {
             // 有人已 OK 认领：别人按返回也不能退回上一界面，需先让认领者取消认领。
-            Toast.makeText(this, "已有玩家确认，请先取消其认领", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("已有玩家确认，请先取消其认领"), Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -17721,7 +20061,7 @@ public final class MainActivity extends Activity {
                     refreshSongSortTitle(0);
                 });
             }
-            Toast.makeText(this, "已刷新随机排序", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("已刷新随机排序"), Toast.LENGTH_SHORT).show();
             return;
         }
         boolean d = !songSortReverse();
@@ -17735,7 +20075,7 @@ public final class MainActivity extends Activity {
                 refreshSongSortTitle(0);
             });
         }
-        Toast.makeText(this, d ? "已切换：降序" : "已切换：升序", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, d ? tr("已切换：降序") : tr("已切换：升序"), Toast.LENGTH_SHORT).show();
     }
 
     /** 功能键2文字用：当前歌曲列表按当前排序是否分成多个分组（>=2）。
@@ -17757,7 +20097,7 @@ public final class MainActivity extends Activity {
     private void jumpNextSongGroup() {
         if (songGridView == null || currentSongs == null || currentSongs.isEmpty()) return;
         int n = currentSongs.size();
-        int cur = songGridView.getSelectedItemPosition();
+        int cur = songGridView instanceof CastSongGrid?((CastSongGrid)songGridView).cursor:songGridView.getSelectedItemPosition();
         if (cur < 0) cur = 0;
         if (cur >= n) cur = n - 1;
         // ★用 sortSegment 取分段（与左上角标题一致）；补位格跳过，往后找第一首真实歌
@@ -17806,7 +20146,7 @@ public final class MainActivity extends Activity {
         if (songGridView == null || currentSongs == null || currentSongs.isEmpty()) return;
         final int PAGE = 12; // 一行4首 × 一屏3行
         int n = currentSongs.size();
-        int cur = songGridView.getSelectedItemPosition();
+        int cur = songGridView instanceof CastSongGrid?((CastSongGrid)songGridView).cursor:songGridView.getSelectedItemPosition();
         if (cur < 0) cur = 0;
         if (cur >= n) cur = n - 1;
         int to = (cur / PAGE + 1) * PAGE;   // 下一页第一首的格位（页首对齐，不是当前位置+12）
@@ -17835,6 +20175,7 @@ public final class MainActivity extends Activity {
     /** 功能键（手柄换名牌卡键）在歌曲页循环切换 5 种排序。 */
     private void cycleSongSort() {
         int next = (songSortMode() + 1) % SORT_MODE_NAMES.length;
+        if(cameraSessionToken!=0&&next==2)next=3;
         saveSongSortMode(next);
         if (adapter != null && currentSongs != null && !currentSongs.isEmpty()) {
             applySongSort(currentSongs);
@@ -17845,7 +20186,7 @@ public final class MainActivity extends Activity {
                 refreshSongSortTitle(0);
             });
         }
-        Toast.makeText(this, "已切换：" + SORT_MODE_NAMES[next], Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, tr("已切换：") + tr(SORT_MODE_NAMES[next]), Toast.LENGTH_SHORT).show();
     }
 
     /** 收藏页功能键：切换「由新到旧 / 由旧到新」，重建收藏列表并回到顶端。 */
@@ -17856,18 +20197,25 @@ public final class MainActivity extends Activity {
             favoritesScreen(); // 重建：favoriteRefs() 会按新顺序重排
             if (songGridView != null) songGridView.post(() -> songGridView.setSelection(0));
         }
-        Toast.makeText(this, "收藏顺序：" + FAV_SORT_NAMES[next], Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, tr("收藏顺序：") + tr(FAV_SORT_NAMES[next]), Toast.LENGTH_SHORT).show();
     }
 
     private void injectNativeKey(int kc) {
-        View before = getCurrentFocus();
+        if(castPresentation!=null && songGridView instanceof CastSongGrid
+                && (isSongGridPage()||isFavGridPage()) && ((CastSongGrid)songGridView).move(kc))return;
+        View before = playerFocus();
         int selBefore = -1;
         if (before instanceof android.widget.AdapterView) {
             selBefore = ((android.widget.AdapterView<?>) before).getSelectedItemPosition();
         }
         long now = SystemClock.uptimeMillis();
-        dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, kc, 0));
-        dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, kc, 0));
+        dispatchingRemoteKey = true;
+        try {
+            dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, kc, 0));
+            dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, kc, 0));
+        } finally {
+            dispatchingRemoteKey = false;
+        }
         // 手动 dispatchKeyEvent 不经过 ViewRootImpl 的 post-IME 分发，跨 View 的焦点搜索
         // (focusSearch)不会自动发生：方向键只在当前 GridView 内滚动选中项，到边界就被吞掉，
         // 永远到不了左侧导航栏。这里在“焦点 View 和列表选中项都没变化”时补一次焦点搜索。
@@ -17877,13 +20225,14 @@ public final class MainActivity extends Activity {
         else if (kc == KeyEvent.KEYCODE_DPAD_UP) dir = View.FOCUS_UP;
         else if (kc == KeyEvent.KEYCODE_DPAD_DOWN) dir = View.FOCUS_DOWN;
         if (dir != 0) {
-            View after = getCurrentFocus();
+            View after = playerFocus();
             int selAfter = -1;
             if (after instanceof android.widget.AdapterView) {
                 selAfter = ((android.widget.AdapterView<?>) after).getSelectedItemPosition();
             }
             if (after == before && selAfter == selBefore) {
-                View anchor = (after != null) ? after : getWindow().getDecorView();
+                View anchor = (after != null) ? after : playerContentHost();
+                if (anchor == null) return;
                 View next = anchor.focusSearch(dir);
                 if (next != null && next != anchor && next.isFocusable()) next.requestFocus();
             }
@@ -17953,11 +20302,714 @@ public final class MainActivity extends Activity {
         return false;
     }
 
+    private volatile int cameraSessionToken, cameraPlayerPid=-1;
+    private int cameraSequence, cameraLastPhase, cameraLastPage;
+    private volatile boolean cameraCalibrated;
+    private boolean cameraSendingKey;
+    private CameraBoundaryView cameraFeedback;
+    private static final long CAMERA_HINT_SLIDE_MS=300, CAMERA_HINT_HOLD_MS=1500;
+    private String cameraFeedbackState="";
+    private volatile long cameraLastFrame, cameraLastPerson;
+    private volatile int cameraPoseState;
+    private CameraBoundaryView cameraBoundaryView;
+    private int cameraEdgeSide;
+    private CameraHandCursorView cameraHandCursor;
+    private View cameraMenuRoot;
+    private CameraDwellTarget dwellTarget;
+    private long dwellSince;
+    private float dwellAnchorX, dwellAnchorY;
+    private View cameraDwellRoot, cameraDwellModal;
+    private boolean cameraDwellBlocked, cameraDwellNeedsMove, bluePointerSeen;
+    private float blueLastX, blueLastY, blueRearmX, blueRearmY;
+    private boolean dwellConsumed;
+    private int cameraRegion;
+    private final CameraPointerGestures cameraGestures=new CameraPointerGestures(new CameraPointerGestures.Listener(){
+        public int controls(){return cameraControlMask();}
+        public float controlsAspect(){
+            FrameLayout host=playerContentHost();
+            return host!=null&&host.getHeight()>0?host.getWidth()/(float)host.getHeight():16f/9f;
+        }
+        public void pointers(float lx,float ly,float rx,float ry,boolean lv,boolean rv){
+            ensureCameraHandCursor();
+            boolean canDwell=prepareBlueDwell(rx,ry,rv);
+            CameraDwellTarget snap=canDwell?cameraDwellTarget(rx,ry):null;
+            float rawX=rx,rawY=ry;
+            if(snap!=null && !inSearch){
+                FrameLayout host=playerContentHost();
+                int[] origin=new int[2];
+                host.getLocationOnScreen(origin);
+                float confirmX=(snap.bounds.exactCenterX()-origin[0])/host.getWidth();
+                float confirmY=(snap.bounds.exactCenterY()-origin[1])/host.getHeight();
+                rx=CameraPointerGestures.magneticCoordinate(rx,confirmX,.035f);
+                ry=CameraPointerGestures.magneticCoordinate(ry,confirmY,.050f);
+            }
+            if(cameraHandCursor!=null){
+                cameraHandCursor.update(lx,ly,rx,ry,lv,rv);
+                cameraHandCursor.controls(lv?cameraControlMask():0,cameraRegion,cameraFunctionName(true),cameraFunctionName(false),tr("向上滚动"),tr("向下滚动"),tr("返回"),theme.cAccent);
+            }
+            float shownX=cameraHandCursor==null?rx:cameraHandCursor.blueX();
+            float shownY=cameraHandCursor==null?ry:cameraHandCursor.blueY();
+            if(snap!=null && !snap.same(cameraDwellTarget(shownX,shownY))) snap=null;
+            updateCameraDwell(snap,rawX,rawY,shownX,shownY,canDwell);
+        }
+        public void redRing(boolean visible,int progress){if(cameraHandCursor!=null)cameraHandCursor.redRing(visible,progress);}
+        public void region(int r){
+            cameraRegion=r;
+            if(cameraHandCursor!=null)cameraHandCursor.region(r);
+            if(r==CameraPointerGestures.UP||r==CameraPointerGestures.DOWN)clearCameraDwell();
+        }
+        public void action(int r){
+            if(cameraMenuRoot!=root||(cameraControlMask()&r)==0)return;
+            if(r==CameraPointerGestures.BACK){
+                cameraSendKey(KeyEvent.KEYCODE_BACK);
+                return;
+            }
+            if(r==CameraPointerGestures.UP||r==CameraPointerGestures.DOWN){
+                View scroll=cameraScrollable();
+                int direction=r==CameraPointerGestures.UP?-1:1;
+                if(scroll==null)return;
+                if(scroll instanceof AbsListView){
+                    // Keep the selected row in sync with the scroll, otherwise GridView can
+                    // restore the previous selected item and jump backwards during layout.
+                    AbsListView list=(AbsListView)scroll;
+                    int count=list.getCount();
+                    if(count==0)return;
+                    int columns=list instanceof GridView?Math.max(1,((GridView)list).getNumColumns()):1;
+                    int selected=list.getSelectedItemPosition();
+                    if(selected<list.getFirstVisiblePosition()||selected>list.getLastVisiblePosition()){
+                        selected=direction>0?list.getFirstVisiblePosition():list.getLastVisiblePosition();
+                    }
+                    int next=Math.max(0,Math.min(count-1,selected+direction*columns));
+                    if(next==selected)return;
+                    if(!list.hasFocus())list.requestFocus();
+                    list.setSelection(next);
+                }else if(scroll.canScrollVertically(direction)){
+                    int distance=Math.max(dp(48),scroll.getHeight()/5)*direction;
+                    scroll.scrollBy(0,distance);
+                }
+            }else{
+                int key=r==CameraPointerGestures.LEFT?MotionServer.KEY_SWITCH_CHAR:MotionServer.KEY_FUNC2;
+                cameraSendKey(key);
+            }
+        }
+        public void state(String message){showCameraStatus(message);}
+        public void lost(){clearCameraDwell();if(cameraHandCursor!=null)cameraHandCursor.lost();}
+    });
+    private final Runnable cameraPointerExpiry=()->cameraGestures.expiry(SystemClock.elapsedRealtime());
+    private View cameraScrollable(){
+        // Never scroll the page behind a modal. Leaderboards wrap root in a ScrollView.
+        if(inGameDialog)return findCameraScrollable(gameDialogOverlay);
+        if(showPause)return findCameraScrollable(pauseOverlay);
+        if((isSongGridPage()||isFavGridPage())&&songGridView!=null&&cameraScrollDirections(songGridView)!=0)
+            return songGridView;
+        if(root==null||!root.isShown())return null;
+        for(android.view.ViewParent parent=root.getParent();parent instanceof View && parent!=screenContainer;parent=parent.getParent()){
+            View outer=(View)parent;
+            if(cameraScrollDirections(outer)!=0)return outer;
+        }
+        return findCameraScrollable(root);
+    }
+    private int cameraScrollDirections(View view){
+        if(view==null||!view.isShown()||view.getHeight()<=0||view.getAlpha()<=0)return 0;
+        int directions=0;
+        if(view.canScrollVertically(-1))directions|=CameraPointerGestures.UP;
+        if(view.canScrollVertically(1))directions|=CameraPointerGestures.DOWN;
+        return directions;
+    }
+    private View findCameraScrollable(View view){
+        if(view==null||view.getVisibility()!=View.VISIBLE||view.getAlpha()<=0)return null;
+        if(cameraScrollDirections(view)!=0)return view;
+        if(view instanceof ViewGroup){
+            ViewGroup group=(ViewGroup)view;
+            for(int i=group.getChildCount()-1;i>=0;i--){
+                View child=findCameraScrollable(group.getChildAt(i));if(child!=null)return child;
+            }
+        }
+        return null;
+    }
+    private int cameraControlMask(){
+        if(cameraModePhase()<3)return 0;
+        int mask=cameraScrollDirections(cameraScrollable());
+        if(!inGameDialog&&!showPause){
+            if(isSongGridPage()||isFavGridPage()||inSelectScreen)mask|=CameraPointerGestures.LEFT;
+            if(isSongGridPage()||(inSelectScreen&&selSportBtn!=null&&selSportBtn.isShown()))mask|=CameraPointerGestures.RIGHT;
+        }
+        if(mask!=0)mask|=CameraPointerGestures.BACK;
+        return mask;
+    }
+    private ArrayList<String> cameraPageHints(){
+        ArrayList<String> hints=new ArrayList<>();
+        int controls=cameraControlMask();
+        if(controls!=0){
+            hints.add(tr("左手屏幕中央 控制中心"));
+            if((controls&(CameraPointerGestures.UP|CameraPointerGestures.DOWN))!=0)hints.add(tr("上下停留 2 秒 · 滚动"));
+            if((controls&CameraPointerGestures.LEFT)!=0)hints.add(tr("左侧")+ " · "+cameraFunctionName(true));
+            if((controls&CameraPointerGestures.RIGHT)!=0)hints.add(tr("右侧")+ " · "+cameraFunctionName(false));
+            if((controls&CameraPointerGestures.BACK)!=0)hints.add(tr("中央 · 返回"));
+        }
+        hints.add(tr("蓝球停留 2 秒 · 确认"));
+        return hints;
+    }
+
+    private String cameraFunctionName(boolean left){
+        return tr(left?(inSelectScreen?"切换名牌":isFavGridPage()?"切换收藏顺序":"切换排序"):
+                inSelectScreen?"运动模式":songHasMultipleGroups()?"下一分组":"下一页");
+    }
+    private static final class CameraDwellTarget {
+        final View view,item;final int position;final long id;final android.graphics.Rect bounds;
+        CameraDwellTarget(View view,View item,int position,long id,android.graphics.Rect bounds){
+            this.view=view;this.item=item;this.position=position;this.id=id;this.bounds=bounds;
+        }
+        boolean same(CameraDwellTarget other){return other!=null&&view==other.view&&item==other.item&&position==other.position&&id==other.id;}
+    }
+    private void clearCameraDwell(){
+        dwellTarget=null;dwellSince=0;dwellConsumed=false;
+        if(cameraHandCursor!=null)cameraHandCursor.dwell(0);
+    }
+    private CameraDwellTarget cameraDwellTarget(float x,float y){
+        int[] point=cameraScreenPoint(x,y);FrameLayout host=playerContentHost();
+        if(point==null||host==null)return null;
+        View target=cameraTarget(host,point[0],point[1]);
+        if(target==null||target==host)return null;
+        View item=target;int position=-1;long id=-1;
+        if(target instanceof android.widget.AbsListView){
+            android.widget.AbsListView list=(android.widget.AbsListView)target;
+            int[] xy=new int[2];list.getLocationOnScreen(xy);
+            position=list.pointToPosition(point[0]-xy[0],point[1]-xy[1]);
+            if(position<0||list.getAdapter()==null||!list.getAdapter().isEnabled(position))return null;
+            item=list.getChildAt(position-list.getFirstVisiblePosition());if(item==null)return null;
+            id=list.getAdapter().getItemId(position);
+        }
+        android.graphics.Rect bounds=new android.graphics.Rect();
+        return item.getGlobalVisibleRect(bounds)?new CameraDwellTarget(target,item,position,id,bounds):null;
+    }
+    private boolean cameraScrollActive(){
+        return cameraRegion==CameraPointerGestures.UP||cameraRegion==CameraPointerGestures.DOWN;
+    }
+    private boolean prepareBlueDwell(float x,float y,boolean present) {
+        View modal=inGameDialog?gameDialogOverlay:showPause?pauseOverlay:null;
+        boolean blocked=cameraModePhase()<3 || (inSelectScreen && !selChipsReady) || (showPause && pauseButtons==null);
+        if(root!=cameraDwellRoot || modal!=cameraDwellModal || blocked!=cameraDwellBlocked){
+            clearCameraDwell();
+            if(bluePointerSeen){
+                cameraDwellNeedsMove=true;
+                blueRearmX=blueLastX;blueRearmY=blueLastY;
+            }
+            cameraDwellRoot=root;cameraDwellModal=modal;cameraDwellBlocked=blocked;
+        }
+        if(!present)return false;
+        bluePointerSeen=true;blueLastX=x;blueLastY=y;
+        if(blocked){
+            cameraDwellNeedsMove=true;
+            blueRearmX=x;blueRearmY=y;
+            return false;
+        }
+        if(cameraDwellNeedsMove){
+            if(Math.hypot((x-blueRearmX)*1.6f,y-blueRearmY)<.018f)return false;
+            cameraDwellNeedsMove=false;
+        }
+        return true;
+    }
+    private void focusCameraTarget(CameraDwellTarget hit) {
+        // 蓝球只锁定屏幕内的卡片。GridView 的焦点或 selection 会触发布局滚动。
+        if (!(hit.view instanceof AbsListView) && hit.view.isFocusable() && !hit.view.hasFocus())
+            hit.view.requestFocus();
+    }
+    private void updateCameraDwell(CameraDwellTarget hit,float x,float y,float displayX,float displayY,boolean activeHand){
+        if(!activeHand||cameraModePhase()<3||hit==null){clearCameraDwell();return;}
+        if (inSearch) {
+            int[] point = cameraScreenPoint(x,y);
+            Rect bounds = hit.bounds;
+            int inset = Math.min(dp(8), Math.min(bounds.width(),bounds.height()) / 6);
+            if (point == null || point[0] < bounds.left + inset || point[0] >= bounds.right - inset
+                    || point[1] < bounds.top + inset || point[1] >= bounds.bottom - inset) {
+                if (!dwellConsumed || !hit.same(dwellTarget)) clearCameraDwell();
+                return;
+            }
+        }
+        // A moving list must never be pulled back to an old focused card by the blue hand.
+        if(cameraScrollActive()&&hit.view==cameraScrollable()){clearCameraDwell();return;}
+        long now=SystemClock.elapsedRealtime();
+        if(!hit.same(dwellTarget)){
+            dwellTarget=hit;dwellSince=now;dwellConsumed=false;
+            dwellAnchorX=x;dwellAnchorY=y;
+            if (!inSearch) focusCameraTarget(hit);
+        }
+        if(dwellConsumed)return;
+        if (inSearch && Math.hypot((x-dwellAnchorX)*1.6f,y-dwellAnchorY) > .016f) {
+            dwellAnchorX=x;dwellAnchorY=y;dwellSince=now;
+        }
+        int progress=(int)Math.min(100,(now-dwellSince)*100/CameraPointerGestures.DWELL_MS);
+        if(cameraHandCursor!=null)cameraHandCursor.dwell(progress);
+        if(progress==100){
+            CameraDwellTarget actual=cameraDwellTarget(x,y);
+            if(!hit.same(actual)){clearCameraDwell();return;}
+            dwellConsumed=true;
+            if(cameraHandCursor!=null){cameraHandCursor.dwell(0);cameraHandCursor.click(displayX,displayY);}
+            cameraPointerClick(x,y);
+        }
+    }
+    private long cameraCalibrationAt;
+    private boolean cameraCalibrationHint;
+    private static final int LOCAL_CAMERA_PERMISSION=763;
+    private static final int LOCAL_CAMERA_PID=2147483621;
+    private LocalCameraPose localCamera;
+    private View localCalibrationView;
+
+    private long localCalibratedSince;
+
+    void toggleLocalCamera(){
+        if(localCamera!=null){endCameraSession(true);return;}
+        if(!cameraEligible()){
+            Toast.makeText(this,tr("请先返回首页，并停止其他摄像头体感"),Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if(!getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_FRONT)){
+            Toast.makeText(this,tr("本机没有可用的前置摄像头"),Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if(checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED){
+            requestPermissions(new String[]{Manifest.permission.CAMERA},LOCAL_CAMERA_PERMISSION);
+            return;
+        }
+        startLocalCamera();
+    }
+
+    private void startLocalCamera(){
+        if(phoneNeedsExternalDisplay() || !cameraEligible())return;
+        stopCastCalibration();
+        ensureMotionServer();
+        if(atHome&&root!=null&&"settingsHome".equals(root.getTag()))workoutHomeScreen();
+        int token=++cameraSequence;
+        cameraSessionToken=token;
+        cameraPlayerPid=LOCAL_CAMERA_PID;
+        cameraCalibrated=false;
+        cameraCalibrationAt=SystemClock.elapsedRealtime();
+        cameraLastFrame=cameraLastPerson=cameraCalibrationAt;
+        localCalibratedSince=0;
+        cameraGestures.reset();
+        cancelSelectCountdown();
+        showCameraCalibrationProgress(0,"请站在本机摄像头前");
+        pushCameraState();
+        final int rotation=getWindowManager().getDefaultDisplay().getRotation();
+        localCamera=new LocalCameraPose(this,rotation*90,new LocalCameraPose.Listener(){
+            public void frame(float[][] points,int state,long timestamp,float aspect){
+                spatialFrame(points,state,timestamp,aspect,null);
+            }
+            public void spatialFrame(float[][] points,int state,long timestamp,float aspect,float[][] spatial){
+                if(token!=cameraSessionToken)return;
+                long received=SystemClock.elapsedRealtime();
+                handleHostCameraPose(LOCAL_CAMERA_PID,token,state,points,received,timestamp,aspect,spatial);
+                ui.post(()->{
+                    if(token!=cameraSessionToken||cameraCalibrated)return;
+                    String issue=state==2?"检测到多人，请仅保留一位玩家":state!=1?"请将全身置于画面中":LocalCameraPose.calibrationIssue(points);
+                    if(issue!=null)localCalibratedSince=0;
+                    else if(localCalibratedSince==0)localCalibratedSince=timestamp;
+                    int progress=localCalibratedSince==0?0:(int)Math.min(100,(timestamp-localCalibratedSince)/50);
+                    showCameraCalibrationProgress(progress,issue==null?"保持站位":issue);
+                    showLocalCalibrationDots(state==1?points:null);
+                    if(progress==100){
+                        cameraCalibrated=true;
+                        clearCameraCalibrationView();
+                        removeLocalCalibrationDots();
+                        if(inSelectScreen&&selectRef!=null&&!supportsCamera(selectRef))exitSelectScreen();
+                        else if(isSongGridPage()&&currentRefs!=null)showSongs(currentRefs,currentLabel);
+                        else if(isFavGridPage())favoritesScreen();
+                        showCameraStatus("摄像头体感连接成功");
+                        pushCameraState();
+                    }
+                });
+            }
+            public void error(){
+                ui.post(()->{
+                    if(token!=cameraSessionToken)return;
+                    endCameraSession(true);
+                    Toast.makeText(MainActivity.this,tr("本机摄像头无法开启或识别失败"),Toast.LENGTH_LONG).show();
+                });
+            }
+        });
+    }
+
+    private void showLocalCalibrationDots(float[][] points){
+        FrameLayout host=playerContentHost();
+        if(host==null)return;
+        updateCameraFigure(points);
+        if(localCalibrationView==null||localCalibrationView.getParent()!=host){
+            removeLocalCalibrationDots();
+            localCalibrationView=new View(this){
+                @Override protected void onDraw(Canvas canvas){
+                    drawCameraFigure(canvas,0,0,getWidth(),getHeight(),theme.cAccent,false);
+                }
+            };
+            int height=Math.max(dp(128),host.getHeight()/3);
+            FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(height*4/5,height,Gravity.CENTER);
+            host.addView(localCalibrationView,lp);
+        }
+        localCalibrationView.invalidate();
+    }
+
+    private void removeLocalCalibrationDots(){
+        if(localCalibrationView!=null&&localCalibrationView.getParent() instanceof ViewGroup)
+            ((ViewGroup)localCalibrationView.getParent()).removeView(localCalibrationView);
+        localCalibrationView=null;
+    }
+
+    private void stopLocalCamera(){
+        if(localCamera!=null){localCamera.close();localCamera=null;}
+        removeLocalCalibrationDots();
+        updateCameraFigure(null);
+    }
+
+    private void handleHostCameraPose(int pid,int token,int state,float[][] pose,long when,long sampled,float aspect,float[][] spatial){
+                    if(token==0||token!=cameraSessionToken||pid!=cameraPlayerPid)return;
+                    cameraLastFrame=when;
+                    cameraPoseState=state;
+                    if(state==1){cameraLastPerson=when;if(cameraRound&&scoringActive)onCameraPoseScore(pose,sampled,aspect,spatial);}
+                    else if(cameraRound)clearCameraPoseHistory();
+                    ui.post(() -> {
+                        if(token!=cameraSessionToken||SystemClock.elapsedRealtime()-when>350||when<cameraLastFrame)return;
+                        updateCameraMode();
+                        int phase=cameraModePhase();
+                        if(phase==2&&cameraDotsInGame){
+                            updateCameraFigure(state==1?pose:null);
+                        }
+                        if(state!=1){
+                            cameraGestures.reset();
+                            if(phase>=3){
+                                showCameraPersistentStatus(state==2?"检测到多人，暂停手势":"未检测到玩家，请回到画面");
+                            }
+                            if(cameraModePhase()==2)for(int i=0;i<gShaking.length;i++)gShaking[i]=false;
+                            return;
+                        }
+                        if(phase>=3&&(cameraFeedbackState.equals(tr("未检测到玩家，请回到画面"))
+                                ||cameraFeedbackState.equals(tr("检测到多人，暂停手势")))){
+                            cameraFeedbackState="";
+                            showCameraStatus("已重新检测到玩家");
+                        }
+                        if (phase == 2 && active) {
+                            cameraEdgeSide = CameraBoundaryView.warningSide(pose, cameraEdgeSide);
+                            updateCameraBoundary(when);
+                        }
+                        if(phase==3||phase==4||phase==5){cameraGestures.update(pose,when,aspect);ui.removeCallbacks(cameraPointerExpiry);ui.postDelayed(cameraPointerExpiry,CameraPointerGestures.EXPIRY_MS+20);}
+                    });
+                    }
+
+    private boolean cameraEligible() {
+        if(cameraSessionToken!=0||active||inPlaySession||inPkWait||pkWaitingOnSelect||roomOnSongs||roomInSelect||inRoomGame)return false;
+        if(inSelectScreen)return selPlayers.size()<=1&&!enjoySelected;
+        return atHome||isSongGridPage()||isFavGridPage();
+    }
+
+    private int cameraModePhase(){
+        if(cameraSessionToken==0)return 0;
+        if(!cameraCalibrated)return 1;
+        if(inScoreScreen)return 5;
+        if(showPause)return 4;
+        return inPlaySession||active||songLoading?2:3;
+    }
+
+    private void pushCameraState(){
+        if(motionServer!=null)motionServer.pushCameraPhase(cameraModePhase(),cameraSessionToken,cameraEligible());
+    }
+
+    private void updateCameraMode(){
+        if(cameraSessionToken==0)return;
+        int phase=cameraModePhase();
+        if(localCamera!=null)localCamera.playing(phase==2);
+        int page=inSelectScreen?3:isSongGridPage()?1:isFavGridPage()?2:atHome?0:9;
+        if(phase!=cameraLastPhase||page!=cameraLastPage||cameraMenuRoot!=root){
+            cameraMenuRoot=root;
+            cameraGestures.reset();stopLongPressNav();
+            cameraLastPhase=phase;cameraLastPage=page;
+            if(phase==2||phase==1){removeCameraHandCursor();if(phase==2)hideCameraFeedback(true);}
+            else if(phase>=3&&(isSongGridPage()||isFavGridPage())){
+                sortHintIdx=0;
+                ui.removeCallbacks(sortHintHide);
+                ui.removeCallbacks(sortHintTick);
+                ui.post(sortHintTick);
+            }
+        }
+        long now=SystemClock.elapsedRealtime();
+        cameraGestures.expiry(now);
+        if(now-cameraLastFrame>5000){
+            endCameraSession(true);
+            cameraFeedbackState=tr("体感连接中断");
+            displayCameraFeedback(cameraFeedbackState);
+            return;
+        }
+        if (phase != 2 || !active || showPause) {
+            cameraEdgeSide = 0;
+            hideCameraBoundary();
+            return;
+        }
+        long absence = now - cameraLastPerson;
+        long pauseDelay = cameraPoseState == 2 ? 1000L : CameraBoundaryView.LOST_PAUSE_MS;
+        if (absence >= pauseDelay || now - cameraLastFrame >= CameraBoundaryView.LOST_PAUSE_MS) {
+            cameraEdgeSide = 0;
+            hideCameraBoundary();
+            for(int i=0;i<gShaking.length;i++)gShaking[i]=false;
+            showPauseOverlay();
+            cameraGestures.reset();
+            pushCameraState();
+        } else {
+            updateCameraBoundary(now);
+        }
+    }
+
+    private void updateCameraBoundary(long now) {
+        boolean lost = now - cameraLastPerson >= CameraBoundaryView.LOST_WARNING_MS
+                || now - cameraLastFrame >= CameraBoundaryView.LOST_WARNING_MS;
+        if (cameraPoseState == 2 || cameraPoseState == 3 || (cameraEdgeSide == 0 && !lost)) {
+            hideCameraBoundary();
+            return;
+        }
+        FrameLayout host = playerContentHost();
+        if (host == null) return;
+        if (cameraBoundaryView == null || cameraBoundaryView.getParent() != host) {
+            hideCameraBoundary();
+            cameraBoundaryView = new CameraBoundaryView(this);
+            host.addView(cameraBoundaryView, new FrameLayout.LayoutParams(-1, -1));
+        }
+        cameraBoundaryView.update(cameraEdgeSide < 0 ? -1 : 1, tr(lost ? "请回到画面中央" : "请向画面中央移动"));
+    }
+
+    private void hideCameraBoundary() {
+        if (cameraBoundaryView != null && cameraBoundaryView.getParent() instanceof ViewGroup)
+            ((ViewGroup) cameraBoundaryView.getParent()).removeView(cameraBoundaryView);
+        cameraBoundaryView = null;
+    }
+
+    private void endCameraSession(boolean pause){
+        stopLocalCamera();
+        hideCameraBoundary();
+        cameraEdgeSide = 0;
+        cameraGestures.reset();stopLongPressNav();
+        bluePointerSeen=false;cameraDwellNeedsMove=false;
+        int formerCameraPid=cameraPlayerPid;
+        if(cameraSessionToken!=0){
+            if(pendingEntryPid==formerCameraPid && "PHONE".equals(pendingEntrySrc)){
+                pendingEntrySrc=null;pendingEntryAt=0;
+            }
+            for(int i=selPlayers.size()-1;i>=0;i--){
+                SelPlayer sel=selPlayers.get(i);
+                if("PHONE".equals(sel.src)&&sel.pid==formerCameraPid){
+                    if(findCard(sel.cardId)!=null)homeSelectedCardId=sel.cardId;
+                    if(inSelectScreen&&!active)selPlayers.remove(i);
+                }
+            }
+        }
+        cameraSessionToken=0;cameraPlayerPid=-1;cameraCalibrated=false;
+        removeCameraHandCursor();
+        hideCameraFeedback(true);cameraFeedbackState="";
+        cameraLastPhase=0;cameraPoseState=0;
+        clearCameraCalibrationView();
+        if(pause&&active&&!showPause)showPauseOverlay();
+        else if(!active&&!inSelectScreen){
+            if(isSongGridPage()&&currentRefs!=null)showSongs(currentRefs,currentLabel);
+            else if(isFavGridPage())favoritesScreen();
+            else if(inSearch)searchScreen();
+            else if(inList)listScreen();
+        }
+        if(inSelectScreen&&!active&&!simDemoOn){syncSelPlayersToPads();refreshSelectUi();}
+        pushCameraState();
+    }
+    private void ensureCameraHandCursor(){
+        FrameLayout host=playerContentHost();
+        if(host==null)return;
+        if(cameraHandCursor==null||cameraHandCursor.getParent()!=host){
+            removeCameraHandCursor();
+            cameraHandCursor=new CameraHandCursorView(this);
+            host.addView(cameraHandCursor,new FrameLayout.LayoutParams(-1,-1));
+        }
+
+    }
+
+    private void removeCameraHandCursor(){
+        if(cameraHandCursor!=null&&cameraHandCursor.getParent() instanceof ViewGroup)
+            ((ViewGroup)cameraHandCursor.getParent()).removeView(cameraHandCursor);
+        cameraHandCursor=null;
+    }
+
+    private void cameraSendKey(int key){
+        cameraSendingKey=true;
+        try{onRemoteKey("PHONE",cameraPlayerPid,key,1);onRemoteKey("PHONE",cameraPlayerPid,key,0);}
+        finally{stopLongPressNav();cameraSendingKey=false;}
+    }
+
+    /** Screen-relative hit test keeps native TV controls and adapter items on their normal click paths. */
+    private View cameraTarget(FrameLayout host,int x,int y){
+        if(cameraModePhase()<3 || (inSelectScreen && !selChipsReady))return null;
+        if(cameraFeedback!=null && cameraFeedback.coversScreenPoint(x,y))return null;
+        View modal=inGameDialog?gameDialogOverlay:showPause?pauseOverlay:null;
+        if(showPause && (modal==null || pauseButtons==null))return null;
+        View surface=modal==null?host:modal;
+        View front=cameraFrontView(surface,x,y);
+        while(front!=null && front!=surface){
+            if(front.isEnabled() && (front instanceof AbsListView || front.isClickable()))return front;
+            if(!front.isEnabled())return null;
+            android.view.ViewParent parent=front.getParent();
+            front=parent instanceof View?(View)parent:null;
+        }
+        return null;
+    }
+
+    private View cameraFrontView(View view,int x,int y){
+        if(view==cameraHandCursor || view==cameraFeedback || view==cameraBoundaryView
+                || !view.isShown() || view.getAlpha()<=.03f)return null;
+        Rect bounds=new Rect();
+        if(!view.getGlobalVisibleRect(bounds)||!bounds.contains(x,y))return null;
+        if(view instanceof AbsListView)return view;
+        if(view instanceof ViewGroup){
+            ViewGroup group=(ViewGroup)view;
+            View result=null;
+            float depth=Float.NEGATIVE_INFINITY;
+            for(int i=group.getChildCount()-1;i>=0;i--){
+                View child=group.getChildAt(i);
+                if(child.getZ()<=depth)continue;
+                View hit=cameraFrontView(child,x,y);
+                if(hit!=null){result=hit;depth=child.getZ();}
+            }
+            if(result!=null)return result;
+        }
+        if(view.isClickable() || view.getBackground()!=null
+                || (view instanceof ImageView && ((ImageView)view).getDrawable()!=null)
+                || (view instanceof TextView && ((TextView)view).getText().length()!=0))return view;
+        return null;
+    }
+
+    private int[] cameraScreenPoint(float x,float y){
+        FrameLayout host=playerContentHost();
+        if(host==null)return null;
+        int[] position=new int[2];host.getLocationOnScreen(position);
+        position[0]+=(int)(x*host.getWidth());position[1]+=(int)(y*host.getHeight());
+        return position;
+    }
+
+    private void cameraPointerClick(float x,float y){
+        int[] point=cameraScreenPoint(x,y);FrameLayout host=playerContentHost();
+        if(point==null||host==null)return;
+        View target=cameraTarget(host,point[0],point[1]);
+        if(target==null||target==host){showCameraStatus("此处没有可点击项目");return;}
+        cameraSendingKey=true;
+        try{
+            if(!inSelectScreen){
+                pendingEntrySrc="PHONE";pendingEntryPid=cameraPlayerPid;pendingEntryAt=SystemClock.uptimeMillis();
+            }
+            if(target instanceof android.widget.AbsListView){
+                android.widget.AbsListView list=(android.widget.AbsListView)target;
+                int[] xy=new int[2];list.getLocationOnScreen(xy);
+                int pos=list.pointToPosition(point[0]-xy[0],point[1]-xy[1]);
+                if(pos>=0&&list.getAdapter()!=null&&list.getAdapter().isEnabled(pos)){
+                    View item=list.getChildAt(pos-list.getFirstVisiblePosition());
+                    if (item != null) list.performItemClick(item, pos, list.getAdapter().getItemId(pos));
+                }
+            }else {
+                if(target.isFocusable())target.requestFocus();
+                target.performClick();
+            }
+        }finally{cameraSendingKey=false;}
+    }
+
+    private final Runnable restoreCameraFeedback=()->{
+        if(!cameraFeedbackState.isEmpty())displayCameraFeedback(cameraFeedbackState);
+        else hideCameraFeedback(false);
+    };
+
+    private void showCameraStatus(String message){
+        if(cameraSessionToken==0||cameraModePhase()<3||cameraCalibrationHint||!cameraFeedbackState.isEmpty())return;
+        showCameraTransientFeedback(tr(message));
+    }
+
+    private void showCameraTransientFeedback(String value){
+        displayCameraFeedback(value);
+        ui.removeCallbacks(restoreCameraFeedback);
+        ui.postDelayed(restoreCameraFeedback,CAMERA_HINT_HOLD_MS);
+    }
+
+    private void showCameraPersistentStatus(String message){
+        if(cameraSessionToken==0||cameraModePhase()<3||cameraCalibrationHint)return;
+        String value=tr(message);
+        if(!value.equals(cameraFeedbackState)){
+            cameraFeedbackState=value;
+            ui.removeCallbacks(restoreCameraFeedback);
+            displayCameraFeedback(value);
+        }else if(cameraFeedback==null||cameraFeedback.getParent()==null){
+            displayCameraFeedback(value);
+        }
+    }
+
+    private void displayCameraFeedback(String value) {
+        FrameLayout host=playerContentHost();
+        if(host==null)return;
+        if(cameraFeedback==null || cameraFeedback.getParent()!=host) {
+            if(cameraFeedback!=null && cameraFeedback.getParent() instanceof ViewGroup)
+                ((ViewGroup)cameraFeedback.getParent()).removeView(cameraFeedback);
+            cameraFeedback=new CameraBoundaryView(this);
+            cameraFeedback.update(1,value);
+            host.addView(cameraFeedback,new FrameLayout.LayoutParams(-1,-1));
+        } else {
+            cameraFeedback.update(1,value);
+        }
+    }
+
+    private void hideCameraFeedback(boolean clear) {
+        if(clear) {
+            ui.removeCallbacks(restoreCameraFeedback);
+            cameraFeedbackState="";
+        }
+        if(cameraFeedback!=null && cameraFeedback.getParent() instanceof ViewGroup)
+            ((ViewGroup)cameraFeedback.getParent()).removeView(cameraFeedback);
+        cameraFeedback=null;
+    }
+
+    private void clearCameraCalibrationView() {
+        if (!cameraCalibrationHint) return;
+        cameraCalibrationHint=false;
+        hideCameraFeedback(true);
+    }
+
+    private void showCameraCalibrationProgress(int progress,String message) {
+        cameraCalibrationHint=true;
+        String hint=message==null?"":message;
+        displayCameraFeedback(tr("摄像头校准")+progress+"%"+tr(hint));
+    }
+
+    private static String songFileName(SongRef ref) {
+        if(ref==null)return "";
+        if(ref.localFile!=null)return ref.localFile.getName();
+        if(ref.smb!=null)return ref.smb.getName();
+        if(ref.webdavUrl!=null){
+            String segment=Uri.parse(ref.webdavUrl).getLastPathSegment();
+            if(segment!=null)return segment;
+        }
+        String name=ref.name;
+        int label=name.indexOf(" · ");
+        return label<0?name:name.substring(0,label);
+    }
+    private static boolean supportsCamera(SongRef ref){
+        return songFileName(ref).toLowerCase(Locale.ROOT).matches(".*_c(?:_(?:720|1080))?\\.(?:dtv|ipk|jdtv)$");
+    }
+    private String resolutionBadge(SongRef ref){
+        String name=songFileName(ref).toLowerCase(Locale.ROOT);
+        String key=name.matches(".*_1080\\.(?:dtv|ipk|jdtv)$")?"1080P":name.matches(".*_720\\.(?:dtv|ipk|jdtv)$")?"720P":"";
+        if(key.isEmpty())return "";
+        return theme.strings==null?key:theme.strings.optString(key,key);
+    }
     private void tryStartSelect() {
         if (!inSelectScreen) return;
+        if(cameraSessionToken!=0){
+            int claimed=0;boolean owner=false;
+            for(SelPlayer player:selPlayers)if(player.coach>=0){claimed++;owner="PHONE".equals(player.src)&&player.pid==cameraPlayerPid;}
+            if(!cameraCalibrated||!owner||claimed!=1||enjoySelected||selectRef==null||!supportsCamera(selectRef)){
+                showCameraStatus("摄像头模式仅支持单人和带摄像头标志的歌曲");
+                return;
+            }
+        }
+        clearCameraCalibrationView();
+
         // ★房间对局：不允许本地开跳，必须全员定OK后由房主统一 beginGame（统一对时开跳）
         if (roomInSelect) {
-            Toast.makeText(this, "等待全员定OK后自动开始", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("等待全员定OK后自动开始"), Toast.LENGTH_SHORT).show();
             return;
         }
         // 至少有一张名牌按 OK 认领才允许开跳（试听/演示不受限）。
@@ -17968,7 +21020,7 @@ public final class MainActivity extends Activity {
         if (!simDemoOn && allRandomSelected && motionServer != null && !motionServer.hasClient()) {
             if (!enjoySelected) {
                 enjoySelected = true;
-                Toast.makeText(this, "手柄未连接，已启用视听模式", Toast.LENGTH_LONG).show();
+                Toast.makeText(this, tr("手柄未连接，已启用视听模式"), Toast.LENGTH_LONG).show();
                 refreshSelectUi();
             }
         }
@@ -18065,7 +21117,10 @@ public final class MainActivity extends Activity {
             @Override public void onAnimationEnd(Animator animation) {
                 // 先让准备页（复用过场封面、已完整就位）建好，再移除过场预览，避免中间空一帧闪一下。
                 boolean ok = startGen == generation && startRef != null;
-                if (ok) playSong(startRef);
+                if (ok) {
+                    releaseSelectCoachArt();
+                    playSong(startRef);
+                }
                 else prepareSkipEnterAnim = false;
                 if (finalPreview != null && finalPreview.getParent() != null)
                     ((ViewGroup) finalPreview.getParent()).removeView(finalPreview);
@@ -18161,14 +21216,14 @@ public final class MainActivity extends Activity {
         }
         // 功能栏高亮：0=收藏 1=试听模式 2=全曲随机 3=运动模式 4=PK球 5=开始
         // 选中态背景(白描边主题色)+放大动画，光标移动一眼可见。
-        // 右下角开始按钮：白粗边+跳动只在【真实输入焦点】落到它身上时出现，避免"看着像焦点、按确认却没反应"。
+        // 六个按钮统一跟随游戏导航位置，投屏时系统焦点可能仍在主屏。
         Button[] barBtns = { selFavBtn, selEnjoyBtn, selRandomBtn, selSportBtn, selPkBtn, selStartBtn };
         for (int i = 0; i < barBtns.length; i++) {
             Button b = barBtns[i];
             if (b == null || b.getVisibility() != View.VISIBLE) continue; // 隐藏的PK球跳过焦点
             boolean on = selRow == 1 && selBottomFocus == i;
             // ★用户12-09定稿：PK键与开始键同为焦点在上才高亮+节拍跳动，交给 pulse，不走一次性放大。
-            b.setSelected(on && (i >= 4 ? b.hasFocus() : true));
+            b.setSelected(on && b.isEnabled());
             if (i < 4) b.animate().scaleX(on ? 1.10f : 1f).scaleY(on ? 1.10f : 1f).setDuration(140).start();
             if (on && !b.hasFocus()) b.requestFocus();
         }
@@ -18177,10 +21232,10 @@ public final class MainActivity extends Activity {
         refreshSelChips();
     }
 
-    /** 右下角开始按钮的白粗边/跳动只跟随真实焦点；焦点不在它身上时保持可用态细描边、不跳。 */
+    /** 描边和节拍使用同一选中状态。 */
     private void syncStartBtnPulse() {
-        boolean startOn = selStartBtn != null && selStartBtn.isEnabled() && selStartBtn.hasFocus();
-        boolean pkOn = selPkBtn != null && selPkBtn.getVisibility() == View.VISIBLE && selPkBtn.hasFocus();
+        boolean startOn = selStartBtn != null && selStartBtn.isEnabled() && selStartBtn.isSelected();
+        boolean pkOn = selPkBtn != null && selPkBtn.getVisibility() == View.VISIBLE && selPkBtn.isSelected();
         if (startOn || pkOn) startStartBtnPulse();
         else stopStartBtnPulse();
     }
@@ -18194,7 +21249,7 @@ public final class MainActivity extends Activity {
         selBottomFocus = 5;
         if (!selStartBtn.isEnabled()) selStartBtn.setEnabled(true);
         Runnable grab = () -> {
-            if (!inSelectScreen || selStartBtn == null || !selStartBtn.isEnabled()) return;
+            if (selRow != 1 || selBottomFocus != 5 || !inSelectScreen || selStartBtn == null || !selStartBtn.isEnabled()) return;
             if (!selStartBtn.hasFocus()) selStartBtn.requestFocus();
             refreshSelFocus();
         };
@@ -18208,7 +21263,7 @@ public final class MainActivity extends Activity {
         selRow = 1;
         selBottomFocus = 4;
         Runnable grab = () -> {
-            if (!inSelectScreen || selPkBtn == null || selPkBtn.getVisibility() != View.VISIBLE) return;
+            if (selRow != 1 || selBottomFocus != 4 || !inSelectScreen || selPkBtn == null || selPkBtn.getVisibility() != View.VISIBLE) return;
             if (!selPkBtn.hasFocus()) {
                 try { selPkBtn.setFocusableInTouchMode(true); selPkBtn.requestFocusFromTouch(); }
                 catch (Throwable t) { selPkBtn.requestFocus(); }
@@ -18221,6 +21276,7 @@ public final class MainActivity extends Activity {
 
     /** 点歌后进入。背景与角色立绘从歌曲包现读；底部功能栏第一版只有"开始"。 */
     private void selectScreen(SongRef ref) {
+        if(cameraSessionToken!=0&&!supportsCamera(ref)){showCameraStatus("摄像头模式仅支持带摄像头标志的歌曲");return;}
         stopSongPreview(); // ★12-11：切歌先停上一首预览
         stopPlayback();
         // ★PK大厅是唯一在进选角页后才设置 pkPending 的入口；其它入口先清掉上局残留，
@@ -18506,7 +21562,7 @@ public final class MainActivity extends Activity {
         final String verRel = verLogoRel(original);
         Bitmap verBmp = iconCache.get(verRel);
         if (verBmp != null) selVerIv.setImageBitmap(verBmp);
-        else requestIcon(verRel, "list/verlogo/jd.png");
+        else requestIcon(verRel, "list/verlogo/dtv.png");
         // 布局完成后按文字行实测位置对齐；图标异步到位后再对齐一次（gen 校验防止切歌贴错图）
         Runnable alignLogo = () -> alignSelVerLogo(verCard, songTitle, songArtist);
         songMeta.post(alignLogo);
@@ -18549,7 +21605,10 @@ public final class MainActivity extends Activity {
             //   系统会给获得焦点的卡片画一层默认高亮(defaultFocusHighlight，半透明黑)盖住立绘；
             //   焦点高亮由我们自己的描边负责，关掉系统这层即可，触摸/按OK都不再有遮罩。
             try { card.setDefaultFocusHighlightEnabled(false); } catch (Throwable ignored) {}
-            card.setOnClickListener(v -> { selFocus = idx; refreshSelFocus(); });
+            card.setOnClickListener(v -> {
+                if(cameraSessionToken!=0&&cameraSendingKey)onPlayerSelect("PHONE",idx,cameraPlayerPid,null);
+                else {selFocus=idx;refreshSelFocus();}
+            });
             // 名牌卡只认自己的手柄：焦点落到哪张卡绝不移动任何玩家的名牌。
             // 旧版这里把玩家1的名牌挪到焦点卡，导致 A 手柄换位→selFocus 变→焦点事件把 B 的名牌一起带走（两名牌跟着跑）。
             // 名牌位置只由 moveSelChip(src,pid,…) 按设备独立修改。
@@ -18681,7 +21740,7 @@ public final class MainActivity extends Activity {
                 sportSessionKcal = 0L;
             }
             refreshSelectUi();
-            Toast.makeText(this, sportModeOn ? "运动模式已开启：开始统计本次运动" : "运动模式已关闭：本次运动统计结束", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, sportModeOn ? tr("运动模式已开启：开始统计本次运动") : tr("运动模式已关闭：本次运动统计结束"), Toast.LENGTH_SHORT).show();
         });
 
         // 中间留白，把 PK 球与开始按钮推到最右
@@ -18696,6 +21755,14 @@ public final class MainActivity extends Activity {
         selPkBtn.setVisibility(View.GONE); // ★用户12-07：默认隐藏，玩家OK认领后才显示
         selPkBtn.setTextSize(theme.selBtnTextSp);
         selPkBtn.setBackground(pkBallBg());
+        // Keep the theme's text size and 52dp circle on the same design scale.
+        selPkBtn.setPadding(0,0,0,0);
+        selPkBtn.setMinWidth(0);
+        selPkBtn.setMinimumWidth(0);
+        selPkBtn.setGravity(android.view.Gravity.CENTER);
+        selPkBtn.setIncludeFontPadding(false);
+        selPkBtn.setSingleLine(true);
+        selPkBtn.setText("PK");
         LinearLayout.LayoutParams pkLp = new LinearLayout.LayoutParams(dp(52), dp(52));
         pkLp.leftMargin = dp(10);
         pkLp.rightMargin = dp(12);
@@ -18713,6 +21780,7 @@ public final class MainActivity extends Activity {
         startBtnEcho.setAlpha(0f);
         startWrap.addView(startBtnEcho, new FrameLayout.LayoutParams(-1, -1));
         selStartBtn = button(theme.selStartText);
+        cameraStartLabel = CameraHandCursorView.startLabel(tr("按此开始"));
         // ★用户22:18：PAD touch mode默认焦点高亮层盖在"开始PK"上形成半透明黑框，只关本按钮系统默认层。
         try { selStartBtn.setDefaultFocusHighlightEnabled(false); } catch (Throwable ignored) {}
         selStartBtn.setTextSize(theme.selBtnTextSp);
@@ -18733,81 +21801,66 @@ public final class MainActivity extends Activity {
 
         ensureMotionServer(); // 选角页就启动服务，手机可先连先选
 
-        // 异步读背景与角色立绘，不阻塞页切换。
-        // 不做任何跨页面缓存：每次进选角页都从歌曲包重新读文件，用户替换图片后返回再点歌立刻生效。
-        // 提速：读字节串行(ipk 非线程安全)、解码并行(CPU 密集)、解码后立即降采样（背景长边1280/立绘480）。
+        // 角色立绘优先按原始像素解码。逐张加载并按当前堆空间预留容量给视频与封面。
+        while (coverLru.size() > 12) releaseSongCover(coverLru.keySet().iterator().next());
+        final int artCoachCount = selectNumCoach;
         artWork.execute(() -> {
-            final byte[][] bgBytes = new byte[1][];
-            final byte[][] chBytes = new byte[selectNumCoach][];
-            Ipk ipk = null;
-            try {
-                ipk = open(ref);
-                try { bgBytes[0] = ipk.read(entry(ipk, ref, "map_bkg.tga.ckd"), 4_000_000); }
-                catch (Exception ignored) {}
-                for (int i = 0; i < selectNumCoach; i++) {
-                    try { chBytes[i] = ipk.read(entry(ipk, ref, "coach_" + (i + 1) + ".tga.ckd"), 4_000_000); }
-                    catch (Exception ignored) {}
-                }
-                // 顺带读游戏包原图封面（同一 IPK 会话，零额外开包）：准备页用它替代列表缩略图，画质更好。
-                try {
-                    Bitmap gc = cover(ipk, ref);
-                    if (gc != null) {
-                        // 原图可能很大，长边限 1280（准备页显示宽 480dp，足够清晰），避免推给手机屏保占内存
-                        Bitmap small = scaleLongEdge(gc, 1280);
-                        if (small != gc) gc.recycle();
-                        gameCoverCache = small;
-                        gameCoverCacheKey = ref.idxUid != null && !ref.idxUid.isEmpty()
-                                ? ref.idxUid : (ref.name + "|" + ref.mapDir);
+            Bitmap bg = null;
+            Bitmap[] coaches = new Bitmap[artCoachCount];
+            Bitmap gameCover = null;
+            try (Ipk ipk = open(ref)) {
+                if (gen != selectGen) return;
+                bg = readSelectArt(ipk, ref, "map_bkg.tga.ckd", 2048,
+                        2048 * 2048, 1024 * 1024, 8 * 1024 * 1024);
+                if (bg != null) Log.i(TAG, "SELECT BACKGROUND " + bg.getWidth() + "x" + bg.getHeight());
+                final long coachBudget = 24L * 1024 * 1024;
+                long coachBytes = 0L;
+                for (int i = 0; i < coaches.length && gen == selectGen; i++) {
+                    int maxPixels = (int) Math.max(512L * 512L,
+                            (coachBudget - coachBytes) / (4L * (coaches.length - i)));
+                    Bitmap coach = readSelectArt(ipk, ref, "coach_" + (i + 1) + ".tga.ckd",
+                            2048, maxPixels, 512 * 512, 8 * 1024 * 1024);
+                    coaches[i] = coach;
+                    if (coach != null) {
+                        coachBytes += coach.getAllocationByteCount();
+                        Log.i(TAG, "SELECT COACH " + (i + 1) + " " + coach.getWidth() + "x" + coach.getHeight());
                     }
-                } catch (Exception ignored) {}
-            } catch (Exception e) {
-                Log.w(TAG, "selectScreen read: " + e.getMessage());
-            } finally { if (ipk != null) try { ipk.close(); } catch (Exception ignored) {} }
-
-            int need = 0;
-            if (bgBytes[0] != null) need++;
-            for (int i = 0; i < selectNumCoach; i++) if (chBytes[i] != null) need++;
-            if (need == 0) {
-                ui.post(() -> showSelectArt(gen, null, new Bitmap[selectNumCoach]));
-                return;
-            }
-            final Bitmap[] outBg = new Bitmap[1];
-            final Bitmap[] outCh = new Bitmap[selectNumCoach];
-            final AtomicInteger done = new AtomicInteger(need);
-            Runnable oneDone = () -> {
-                if (done.decrementAndGet() == 0) {
-                    ui.post(() -> {
-                        if (gen != selectGen || !inSelectScreen) {
-                            recycleSelectArt(outBg[0], outCh);
-                            if (outBg[0] == selectBgBitmap) selectBgBitmap = null;
-                            return;
-                        }
-                        showSelectArt(gen, outBg[0], outCh);
-                    });
                 }
-            };
-            if (bgBytes[0] != null) artWork.execute(() -> {
-                try {
-                    Bitmap raw = decodeArt(bgBytes[0]);
-                    Bitmap bg = scaleLongEdge(raw, 1280);
-                    if (raw != bg) raw.recycle();
-                    outBg[0] = bg;
-                } catch (Exception ignored) {}
-                oneDone.run();
-            });
-            for (int i = 0; i < selectNumCoach; i++) {
-                if (chBytes[i] == null) continue;
-                final int ci = i;
-                artWork.execute(() -> {
-                    try {
-                        Bitmap raw = decodeArt(chBytes[ci]);
-                        Bitmap small = scaleLongEdge(raw, 480);
-                        if (raw != small) raw.recycle();
-                        outCh[ci] = small;
-                    } catch (Exception ignored) {}
-                    oneDone.run();
-                });
+                if (gen == selectGen) {
+                    Bitmap externalCover = readSongFolderCover(ref, false);
+                    if (externalCover != null) {
+                        try { gameCover = scaleLongEdge(externalCover, 1280); }
+                        finally { if (externalCover != gameCover) externalCover.recycle(); }
+                    } else {
+                        for (String suffix : COVER_SUFFIXES) {
+                            gameCover = readSelectArt(ipk, ref, suffix, 1280);
+                            if (gameCover != null) {
+                                saveSongFolderCover(ref, false, gameCover);
+                                break;
+                            }
+                        }
+                    }
+                }
+            } catch (OutOfMemoryError e) {
+                Log.w(TAG, "选角封面内存不足，跳过 " + ref.name, e);
+            } catch (Exception e) {
+                Log.w(TAG, "选角图片读取失败：" + ref.name, e);
             }
+            final Bitmap background = bg;
+            final Bitmap loadedCover = gameCover;
+            ui.post(() -> {
+                if (gen != selectGen || !inSelectScreen) {
+                    recycleSelectArt(background, coaches);
+                    if (loadedCover != null) loadedCover.recycle();
+                    return;
+                }
+                if (loadedCover != null) {
+                    gameCoverCache = loadedCover;
+                    gameCoverCacheKey = ref.idxUid != null && !ref.idxUid.isEmpty()
+                            ? ref.idxUid : (ref.name + "|" + ref.mapDir);
+                }
+                showSelectArt(gen, background, coaches);
+            });
         });
         refreshSelFocus();
         // 视听模式是全局开关：已经开启时再点歌进选角页，真实焦点必须直接落在右下角「开始欣赏」，
@@ -18815,6 +21868,7 @@ public final class MainActivity extends Activity {
         if (enjoySelected) focusSelStartBtn();
         else if (cards.getChildAt(0) != null) cards.getChildAt(0).requestFocus();
         else selStartBtn.requestFocus();
+        startSongPreview(ref, gen);
     }
 
     /** 选角页贴背景/立绘（主线程调用）。gen 校验防止快速切歌时旧图贴到新页。 */
@@ -18962,6 +22016,11 @@ public final class MainActivity extends Activity {
     }
 
     /** 切页竞争：解码完成但页面已换，立即回收本次解码的位图，避免无缓存后内存堆积。 */
+    private void releaseSelectCoachArt() {
+        if (selCards != null) for (ImageView card : selCards) if (card != null) card.setImageDrawable(null);
+        if (selCardEchoes != null) for (ImageView echo : selCardEchoes) if (echo != null) echo.setImageDrawable(null);
+    }
+
     private static void recycleSelectArt(Bitmap bg, Bitmap[] ch) {
         if (bg != null && !bg.isRecycled()) bg.recycle();
         if (ch != null) for (Bitmap b : ch) if (b != null && !b.isRecycled()) b.recycle();
@@ -18995,35 +22054,75 @@ public final class MainActivity extends Activity {
     /** 全曲随机模式：选角页 15 秒倒计时，实时跳秒显示；到 0 自动认领焦点人物并开始。
      *  任何用户主动操作（认领/开始/切模式）都会取消倒计时。 */
     private void startSelectCountdown(int gen) {
+        if (cameraSessionToken != 0) return;
         cancelSelectCountdown();
         if (!allRandomSelected || !inSelectScreen || screenContainer == null) return;
-        final int[] left = {theme.countdownSeconds};
-        TextView tv = new TextView(this);
-        tv.setText(theme.countdownSeconds + " " + theme.countdownText);
-        tv.setTextSize(theme.countdownTextSp);
-        tv.setTypeface(null, android.graphics.Typeface.BOLD);
-        tv.setTextColor(theme.countdownTextColor);
-        tv.setBackgroundColor(theme.countdownBgColor);
-        tv.setPadding(dp(20), dp(10), dp(20), dp(10));
-        tv.setFocusable(false);
-        tv.setClickable(false);
-        selCountdownTv = tv;
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        lp.topMargin = dp(16);
-        screenContainer.addView(tv, lp);
-        selCountdownEndAt = SystemClock.uptimeMillis() + theme.countdownSeconds * 1000L;
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setMinimumWidth(dp(154));
+        card.setPadding(dp(16), dp(8), dp(16), dp(9));
+        card.setBackground(menuSurface(theme.countdownBgColor, withAlpha(theme.countdownTextColor, 48)));
+        card.setFocusable(false);
+        card.setClickable(false);
+
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER);
+        TextView seconds = new TextView(this);
+        seconds.setGravity(Gravity.CENTER);
+        seconds.setTextSize(theme.countdownTextSp);
+        seconds.setTextColor(theme.countdownTextColor);
+        seconds.setTypeface(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD);
+        seconds.setMinWidth(dp(theme.countdownTextSp * 2));
+        seconds.setText(Integer.toString(theme.countdownSeconds));
+        header.addView(seconds, new LinearLayout.LayoutParams(-2, -2));
+
+        TextView caption = new TextView(this);
+        caption.setText(theme.countdownText);
+        caption.setTextSize(Math.max(10, theme.countdownTextSp * .62f));
+        caption.setTextColor(theme.countdownTextColor);
+        caption.setMaxWidth(dp(235));
+        LinearLayout.LayoutParams label = new LinearLayout.LayoutParams(-2, -2);
+        label.leftMargin = dp(6);
+        header.addView(caption, label);
+        card.addView(header, new LinearLayout.LayoutParams(-1, -2));
+
+        FrameLayout track = new FrameLayout(this);
+        track.setBackground(menuSurface(withAlpha(theme.countdownTextColor, 42), Color.TRANSPARENT));
+        View remaining = new View(this);
+        remaining.setPivotX(0f);
+        remaining.setBackground(menuSurface(theme.cAccent, Color.TRANSPARENT));
+        track.addView(remaining, new FrameLayout.LayoutParams(-1, -1));
+        LinearLayout.LayoutParams line = new LinearLayout.LayoutParams(-1, dp(3));
+        line.topMargin = dp(5);
+        card.addView(track, line);
+
+        FrameLayout.LayoutParams location = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        location.topMargin = dp(16);
+        screenContainer.addView(card, location);
+        selCountdownView = card;
+        long duration = theme.countdownSeconds * 1000L;
+        long endsAt = SystemClock.uptimeMillis() + duration;
         selCountdownRun = new Runnable() {
+            private long displayed = theme.countdownSeconds;
             @Override public void run() {
-                if (!inSelectScreen || gen != selectGen || !allRandomSelected) { cancelSelectCountdown(); return; }
-                long remain = selCountdownEndAt - SystemClock.uptimeMillis();
-                if (remain <= 0) {
+                if (!inSelectScreen || gen != selectGen || !allRandomSelected) {
+                    cancelSelectCountdown();
+                    return;
+                }
+                long left = endsAt - SystemClock.uptimeMillis();
+                if (left <= 0) {
                     cancelSelectCountdown();
                     autoConfirmAndStart();
                     return;
                 }
-                left[0] = (int) ((remain + 999) / 1000);
-                if (selCountdownTv != null) selCountdownTv.setText(left[0] + " " + theme.countdownText);
-                ui.postDelayed(this, theme.countdownRefreshMs); // 皮肤可配刷新间隔，跳秒及时
+                long wholeSeconds = (left + 999) / 1000;
+                if (wholeSeconds != displayed) {
+                    displayed = wholeSeconds;
+                    seconds.setText(Long.toString(wholeSeconds));
+                }
+                remaining.setScaleX(left / (float) duration);
+                ui.postDelayed(this, Math.min(left, theme.countdownRefreshMs));
             }
         };
         ui.post(selCountdownRun);
@@ -19032,10 +22131,10 @@ public final class MainActivity extends Activity {
     /** 取消选角页倒计时并移除提示。 */
     private void cancelSelectCountdown() {
         if (selCountdownRun != null) { ui.removeCallbacks(selCountdownRun); selCountdownRun = null; }
-        if (selCountdownTv != null) {
-            Object p = selCountdownTv.getParent();
-            if (p instanceof ViewGroup) ((ViewGroup) p).removeView(selCountdownTv);
-            selCountdownTv = null;
+        if (selCountdownView != null) {
+            Object p = selCountdownView.getParent();
+            if (p instanceof ViewGroup) ((ViewGroup) p).removeView(selCountdownView);
+            selCountdownView = null;
         }
     }
 
@@ -19331,6 +22430,8 @@ public final class MainActivity extends Activity {
 
     /** 皮肤随机加载提示：优先 skin.json 的 loadingHints，缺省用内置兜底。 */
     private String randomLoadingHint() {
+        String cached=theme.language.equals("zh-Hans")?homeFeed.hint():"";
+        if(!cached.isEmpty())return cached;
         if (theme != null && !theme.loadingHints.isEmpty())
             return theme.loadingHints.get(new Random().nextInt(theme.loadingHints.size()));
         String[] fallback = {"准备好了吗？开始舞动你的身体咯！", "加油，你是最棒的！", "右手拿好控制器，开始跳舞啦！"};
@@ -19417,12 +22518,12 @@ public final class MainActivity extends Activity {
     /** 某张玩家档案是否已被别的玩家占用（A 选了 isdd，B 就不能再选 isdd）。 */
     private boolean cardTaken(String cardId, String src, int pid) {
         if (cardId == null || cardId.isEmpty()) return false;
-        for (SelPlayer p : selPlayers) {
+        if(inSelectScreen) for (SelPlayer p : selPlayers) {
             if (src != null && p.src.equals(src) && p.pid == pid) continue; // 自己不算占用
             if (cardId.equals(p.cardId)) return true;
         }
         // 选角页阶段 simPlayers 可能是上一局残留，不能拿来判断占用；只在游戏/评分阶段看它。
-        if (!inSelectScreen) {
+        if (!inSelectScreen && active) {
             for (SimPlayer sp : simPlayers) {
                 if (src != null && sp.src.equals(src) && sp.pid == pid) continue;
                 if (cardId.equals(sp.cardId)) return true;
@@ -19446,18 +22547,17 @@ public final class MainActivity extends Activity {
     /** 换卡后更新绑定档案并回传手机：防止手机下次按键前的 bind 帧把卡打回旧的那张。 */
     private void rememberGameSwitchCard(int pid, PlayerCard card) {
         PhoneCardBind old = phonePadBinds.get(pid);
-        String key = old != null ? old.key : "";
+        PhoneCardBind activePad=connectedPads.get(pid);
+        String key = activePad!=null&&activePad.key!=null&&!activePad.key.isEmpty()?activePad.key:(old!=null?old.key:"");
         PhoneCardBind b = new PhoneCardBind();
         b.key = key; b.cardId = card.id; b.name = card.name; b.color = card.color; b.avatar = card.avatar;
         phonePadBinds.put(pid, b);
+        if(connectedPads.containsKey(pid))connectedPads.put(pid,b);
+        homeSelectedCardId=card.id;
         if (motionServer != null) motionServer.pushBindBack(key, pid, card.id, card.name, card.color, card.avatar);
     }
 
-    /** 名牌抢占（用户 2026-11-27 定稿）：
-     *  ① 按下 OK 认领后名牌锁死——自己不能再换卡，别人也抢不走；
-     *  ② 未 OK 的玩家换卡时，循环找下一张卡：空闲卡直接用；若那张卡正被另一个【未 OK】玩家用着，
-     *     就把它抢过来（B 用），被抢的 A 自动换到别的空闲卡；
-     *  ③ A 找不到空闲卡时，临时建一张叫「玩家」的卡给它——不落盘，只有本局有成绩后才保存成正式卡。 */
+    /** 仅在未确认时循环切换可用档案，保留其他玩家的名牌。 */
     private void switchSelCharacter(String src, int pid) {
         if (playerCards.isEmpty()) return;
         SelPlayer me = null;
@@ -19470,46 +22570,11 @@ public final class MainActivity extends Activity {
         int cur = -1;
         for (int i = 0; i < n; i++)
             if (playerCards.get(i).id != null && playerCards.get(i).id.equals(me.cardId)) { cur = i; break; }
-        if (cur < 0) cur = 0;
-
-        // 从下一张开始循环找目标卡：空闲可用；被未OK玩家占用 → 可抢；被已OK玩家占用 → 锁死跳过。
-        PlayerCard target = null;
-        SelPlayer victim = null;
-        for (int k = 1; k <= n; k++) {
-            int idx = (cur + k) % n;
-            PlayerCard c = playerCards.get(idx);
-            SelPlayer owner = null;
-            for (SelPlayer p : selPlayers) {
-                if (p == me) continue;
-                if (p.cardId != null && p.cardId.equals(c.id)) { owner = p; break; }
-            }
-            if (owner == null) { target = c; break; }              // 空闲卡
-            if (owner.coach < 0) { target = c; victim = owner; break; } // 未OK，可抢
-            // owner.coach>=0 已锁死，继续找下一张
-        }
-        if (target == null) {
-            // 全部被已OK玩家锁死：自己临时用一张「玩家」卡（有成绩后才落盘）
-            assignTempCard(me);
-            refreshSelectUi();
-            return;
-        }
-
-        // B 用目标卡
-        me.cardId = target.id; me.name = target.name; me.color = target.color; me.avatar = target.avatar;
-        me.tempCard = false;
-        rememberGameSwitchCard(pid, target);
-
-        // A 被抢：自动换到别的空闲卡；没有空闲卡则临时建「玩家」卡
-        if (victim != null) {
-            PlayerCard spare = freeCardFrom(0, victim.src, victim.pid);
-            if (spare != null) {
-                victim.cardId = spare.id; victim.name = spare.name;
-                victim.color = spare.color; victim.avatar = spare.avatar; victim.tempCard = false;
-                rememberGameSwitchCard(victim.pid, spare);
-            } else {
-                assignTempCard(victim);
-            }
-        }
+        PlayerCard target = freeCardFrom(cur+1,src,pid);
+        if(target==null)return;
+        me.cardId=target.id; me.name=target.name; me.color=target.color; me.avatar=target.avatar;
+        me.tempCard=false;
+        rememberGameSwitchCard(pid,target);
         refreshSelectUi();
     }
 
@@ -19529,14 +22594,14 @@ public final class MainActivity extends Activity {
         for (int i = 0; i < playerCards.size(); i++)
             if (playerCards.get(i).id != null && playerCards.get(i).id.equals(me.cardId)) { cur = i; break; }
         PlayerCard card = freeCardFrom(cur + 1, src, pid);
-        if (card == null) { Toast.makeText(this, "玩家档案已全部被占用", Toast.LENGTH_SHORT).show(); return; }
+        if (card == null) { Toast.makeText(this, tr("玩家档案已全部被占用"), Toast.LENGTH_SHORT).show(); return; }
         me.cardId = card.id;
         me.name = limitSimName(card.name);
         me.color = card.color != 0 ? card.color : CARD_PALETTE[playerCards.indexOf(card) % CARD_PALETTE.length];
         me.avatar = card.avatar;
         rememberGameSwitchCard(pid, card);
         if (timeline != null) timeline.invalidate();
-        Toast.makeText(this, "玩家档案 → " + card.name, Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, tr("玩家档案 → ") + card.name, Toast.LENGTH_SHORT).show();
     }
 
     /** 按接入顺序给新玩家绑一张未被占用的玩家档案（唯一占用，绝不重复）。 */
@@ -19552,7 +22617,12 @@ public final class MainActivity extends Activity {
                 if (bind.cardId.equals(c.id) && !cardTaken(c.id, src, pid)) return c;
             }
         }
-        return bindCardForJoin(joinIndex);
+        if(joinIndex==0 && "PAD".equals(src) && homeSelectedCardId!=null
+                && !cardTaken(homeSelectedCardId,src,pid)){
+            PlayerCard current=findCard(homeSelectedCardId);
+            if(current!=null)return current;
+        }
+        return freeCardFrom(joinIndex,src,pid);
     }
 
     /** 设备第一次按键时先登记为"未认领玩家"（coach=-1），玩家档案上显示玩家名、无 OK；确认后才贴 OK。 */
@@ -19591,6 +22661,7 @@ public final class MainActivity extends Activity {
 
     /** 玩家认领角色。cardId 为手机指定玩家档案（唯一占用）；name/color/avatar 为档案覆盖字段。 */
     private void onPlayerSelect(String src, int coach, int pid, String name, int color, String avatar, String cardId) {
+        if(cameraSessionToken!=0&&(!cameraSendingKey||!"PHONE".equals(src)||pid!=cameraPlayerPid))return;
         if (!inSelectScreen) return;
         SelPlayer found = null;
         for (SelPlayer p : selPlayers) if (p.src.equals(src) && p.pid == pid) { found = p; break; }
@@ -19649,7 +22720,7 @@ public final class MainActivity extends Activity {
     /** 用选角页认领的玩家身份加入待加入的公开PK，成功后进等待页（等待房主OK/自动开始）。 */
     private void joinPkFromSelect(PkPending pend, SelPlayer me) {
         if (pend == null || me == null) {
-            Toast.makeText(this, "请先选择人物认领玩家", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("请先选择人物认领玩家"), Toast.LENGTH_SHORT).show();
             return;
         }
         PlayerCard pc = findCard(me.cardId);
@@ -19657,20 +22728,20 @@ public final class MainActivity extends Activity {
         final String nickname = pc != null ? pc.name : me.name;
         final String biliUid = pc != null ? pc.biliUid : "";
         final String avatar = pc != null ? pc.avatar : me.avatar;
-        Toast.makeText(this, "正在加入PK…", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, tr("正在加入PK…"), Toast.LENGTH_SHORT).show();
         PK_EXECUTOR.execute(() -> {
             final PkSession s = new PkSession();
             try {
                 org.json.JSONObject r = ScoreApi.pkJoin(pend.matchId, playerId, nickname, biliUid, avatar);
                 if (r.has("error")) {
                     final String err = r.optString("error", "加入失败");
-                    ui.post(() -> Toast.makeText(MainActivity.this, "加入PK失败：" + err, Toast.LENGTH_SHORT).show());
+                    ui.post(() -> Toast.makeText(MainActivity.this, tr("加入PK失败：") + err, Toast.LENGTH_SHORT).show());
                     return;
                 }
                 s.token = r.optString("participant_token", "");
                 org.json.JSONObject pk = r.optJSONObject("pk");
                 if (s.token.isEmpty() || pk == null) {
-                    ui.post(() -> Toast.makeText(MainActivity.this, "加入PK失败：返回数据异常", Toast.LENGTH_SHORT).show());
+                    ui.post(() -> Toast.makeText(MainActivity.this, tr("加入PK失败：返回数据异常"), Toast.LENGTH_SHORT).show());
                     return;
                 }
                 s.matchId = pk.optString("match_id", pend.matchId);
@@ -19687,7 +22758,7 @@ public final class MainActivity extends Activity {
                 ui.post(() -> enterPkWaitOnSelect());
             } catch (Exception e) {
                 final String msg = e.getMessage() == null ? "网络异常" : e.getMessage();
-                ui.post(() -> Toast.makeText(MainActivity.this, "加入PK失败：" + msg, Toast.LENGTH_SHORT).show());
+                ui.post(() -> Toast.makeText(MainActivity.this, tr("加入PK失败：") + msg, Toast.LENGTH_SHORT).show());
             }
         });
     }
@@ -19748,7 +22819,6 @@ public final class MainActivity extends Activity {
         normal.setStroke(dp(2), withAlpha(0xFFFFFFFF, 0x88));
         android.graphics.drawable.StateListDrawable d = new android.graphics.drawable.StateListDrawable();
         d.addState(new int[]{android.R.attr.state_selected}, sel);
-        d.addState(new int[]{android.R.attr.state_focused}, sel);
         d.addState(new int[]{}, normal);
         return d;
     }
@@ -19936,7 +23006,7 @@ public final class MainActivity extends Activity {
         }
         // 运动模式开关：开启=主题色底白字，关闭=面板色底
         if (selSportBtn != null) {
-            selSportBtn.setText("运动模式");
+            selSportBtn.setText(tr("运动模式"));
             selSportBtn.setBackground(selBarBtnBg(sportModeOn ? theme.cAccent : theme.cPanel));
             selSportBtn.setTextColor(barBtnTextColors(sportModeOn ? theme.cAccent : theme.cPanel, sportModeOn ? 0xFFFFFFFF : theme.cText));
         }
@@ -19949,7 +23019,8 @@ public final class MainActivity extends Activity {
             //   这里不能用普通选角页 hasOk 把它 setEnabled(false)——否则按钮拿不到焦点谁也按不了。
             boolean canStart = enjoySelected || simDemoOn || hasOk;
             selStartBtn.setEnabled(canStart);
-            selStartBtn.setText(enjoySelected ? theme.selStartEnjoyText : (canStart ? theme.selStartGoText : theme.selStartWaitText));
+            selStartBtn.setText(enjoySelected ? theme.selStartEnjoyText : !canStart ? theme.selStartWaitText
+                    : cameraSessionToken!=0 ? cameraStartLabel : theme.selStartGoText);
             // “舞动开始”显示时：主题色实心 + 白色粗描边常亮高亮，不依赖焦点（用户要求描白边高亮）。
             // 未可开始时（"请选择人物"）：配色与"全曲随机"关闭态一致（面板色底 + 主题色文字），高亮态不变。
             if (canStart) selStartBtn.setBackground(startBtnActiveBg());
@@ -19961,7 +23032,7 @@ public final class MainActivity extends Activity {
         // ★房间选角定稿：全员OK由房态自动开跳，本地开始键恒为不可选灰态，只提示规则。
         if (roomInSelect && !inRoomGame && selStartBtn != null && !pkWaitingOnSelect && roomBeginCountdown == null) {
             selStartBtn.setEnabled(false);
-            selStartBtn.setText("全员OK后自动开跳");
+            selStartBtn.setText(tr("全员OK后自动开跳"));
             selStartBtn.setBackground(selBarBtnBg(theme.cPanel));
             selStartBtn.setTextColor(barBtnTextColors(theme.cPanel, theme.cText));
             selStartBtn.setSelected(false);
@@ -19985,7 +23056,6 @@ public final class MainActivity extends Activity {
         normal.setStroke(dp(1), withAlpha(0xFFFFFFFF, 0x80));
         android.graphics.drawable.StateListDrawable d = new android.graphics.drawable.StateListDrawable();
         d.addState(new int[]{android.R.attr.state_selected}, focusOn);
-        d.addState(new int[]{android.R.attr.state_focused}, focusOn);
         d.addState(new int[]{}, normal);
         return d;
     }
@@ -20012,11 +23082,11 @@ public final class MainActivity extends Activity {
             float s = 1f + 0.035f * dong; // 咚：按钮轻跳
             // ★用户12-09定稿：PK键获焦时和开始键同节拍跳动；非焦点键复位为1f。
             if (selStartBtn != null) {
-                float v = selStartBtn.hasFocus() ? s : 1f;
+                float v = selStartBtn.isSelected() ? s : 1f;
                 selStartBtn.setScaleX(v); selStartBtn.setScaleY(v);
             }
             if (selPkBtn != null) {
-                float v = (selPkBtn.getVisibility() == View.VISIBLE && selPkBtn.hasFocus()) ? s : 1f;
+                float v = (selPkBtn.getVisibility() == View.VISIBLE && selPkBtn.isSelected()) ? s : 1f;
                 selPkBtn.setScaleX(v); selPkBtn.setScaleY(v);
             }
                 if (startBtnEcho != null) {
@@ -20049,6 +23119,22 @@ public final class MainActivity extends Activity {
     /** gateAtMs>0：房间对局统一起播闸门——后台立即加载，准备页与起播都锚到该时刻（本地时钟口径），
      *  把各端加载耗时差异吸收进倒计时窗口；普通/PK/重播等入口传 0，行为完全不变。 */
     private void playSong(SongRef ref, final long gateAtMs) {
+        if (phoneNeedsExternalDisplay()) {
+            preferredHome();
+            return;
+        }
+        stopCastCalibration();
+        castRound=castPresentation!=null;
+        roundVideoLag=castRound?castVideoDelayMs:-1;
+        castClock.reset();
+        castRoundAudioDelayMs = castRound?Math.max(0,castAudioDelayMs-castClockStartMs):0;
+        castRoundSyncMs=castPresentation!=null&&castVideoDelayMs>=0?castVideoDelayMs-castAudioDelayMs:0;
+        castHudOffsetMs=castPresentation!=null&&castVideoDelayMs>=0?castVideoDelayMs-castRoundAudioDelayMs:0;
+        castVideoReleaseAt=0;
+        final boolean useCamera=cameraSessionToken!=0;
+        int cameraRole=0;if(useCamera)for(SelPlayer player:selPlayers)if(player.pid==cameraPlayerPid&&player.coach>=0){cameraRole=player.coach;break;}
+        final int selectedCameraRole=cameraRole;
+
         playingRef = ref;       // 记住当前曲目，供暂停菜单“重播”
         // 所有播放入口统一进入游玩会话；回放/随机下一首也会重新置位。
         inPlaySession = true;
@@ -20060,6 +23146,9 @@ public final class MainActivity extends Activity {
         // 准备页期间 BGM 继续播放，进入播放画面 1 秒后再淡出。
         // ★房间对局：数据后台立即加载，但准备页延迟到闸门时刻再显示——倒计时期间选角页名牌 OK 保持可见。
         final int token = ++generation;
+        songLoading = true;
+        songLoadStage = 0;
+        removeSongLoadProgress();
         final Runnable doPrepare = () -> { if (token == generation) prepareSongScreen(ref); };
         long preDelay = gateAtMs > 0 ? gateAtMs - System.currentTimeMillis() : 0L;
         if (preDelay > 0) ui.postDelayed(doPrepare, preDelay); else doPrepare.run();
@@ -20067,14 +23156,21 @@ public final class MainActivity extends Activity {
             Ipk ipk = null;
             try {
                 ipk = open(ref);
+                reportSongLoad(token, 15);
+                final boolean tryModels=!pkInGame&&!inRoomGame&&!simDemoOn&&!enjoyMode&&ipk!=null&&gateAtMs<=0;
+
                 Ipk.Entry audioEntry = entry(ipk, ref, ".ogg");
                 Ipk.Entry foundVideo = null;
                 try { foundVideo = entry(ipk, ref, ".webm"); }
-                catch (Exception noWebm) {
-                    // 侧载开启且已有同名文件时，允许 IPK 内没有内置视频。
-                    if (!sidecarOn() || (ref.videoSmb == null && ref.videoUri == null)) throw noWebm;
+                catch (IOException noWebm) {
+                    try { foundVideo = entry(ipk, ref, ".mp4"); }
+                    catch (IOException noMp4) {
+                        if (!sidecarOn() || (ref.videoSmb == null && ref.videoUri == null && ref.videoFile == null))
+                            throw noWebm;
+                    }
                 }
                 final Ipk.Entry videoEntry = foundVideo;
+                reportSongLoad(token, 30);
                 // 当前播放歌曲的原始版本：用于歌词出现前在歌词位置显示版本logo。
                 int orig = 0;
                 try { if (ref.idxOriginal != null) orig = Integer.parseInt(ref.idxOriginal); } catch (Exception ignored) {}
@@ -20087,26 +23183,19 @@ public final class MainActivity extends Activity {
                 }
                 final int finalOrig = orig;
                 ui.post(() -> {
+                    if (token != generation) return;
                     playOriginal = finalOrig;
                     String verRel = verLogoRel(playOriginal);
-                    if (iconCache.get(verRel) == null) requestIcon(verRel, "list/verlogo/jd.png");
+                    if (iconCache.get(verRel) == null) requestIcon(verRel, "list/verlogo/dtv.png");
                 });
-                JSONObject track = json(ipk, ref, "musictrack.tpl.ckd").getJSONArray("COMPONENTS")
-                        .getJSONObject(0).getJSONObject("trackData").getJSONObject("structure");
-                JSONArray m = track.getJSONArray("markers");
-                double[] times = new double[m.length()];
-                for (int i = 0; i < m.length(); i++) times[i] = m.getDouble(i) / 48.0;
-                int offset = (int) Math.round(-track.optDouble("videoStartTime", 0) * 1000);
-                if (Math.abs(offset) > 120000) offset = 0;
-                // 前奏环境音起点（游戏文件决定）：前奏窗口 - 倒数时长。
-                // 倒数时长 = |startBeat| × 每拍毫秒；开头静音 = 窗口 - 倒数，每首歌不同。
-                double beatMsTrack = times.length > 1 ? (times[1] - times[0]) : 468.75;
-                long countInMs = Math.round(Math.abs(track.optDouble("startBeat", 0)) * beatMsTrack);
-                long introDelay = offset - countInMs;   // 视频走到此刻才开始播前奏环境音
-                if (introDelay < 0) introDelay = 0;      // 倒数已覆盖整个窗口时，前奏从 0 播
-                final long finalIntroDelay = introDelay;
-                Log.i(TAG, "AUDIO TIMELINE: window=" + offset + "ms countIn=" + countInMs
-                        + "ms introDelay=" + introDelay + "ms");
+                MusicTimeline track = readMusicTimeline(ipk, ref, true);
+                double[] times = track.markersMs;
+                int offset = track.offsetMs;
+                final long finalIntroDelay = track.introDelayMs;
+                Log.i(TAG, "AUDIO TIMELINE: " + ref.name + " videoStartTime=" + track.videoStartTime
+                        + " window=" + offset + "ms countIn=" + track.countInMs
+                        + "ms introDelay=" + track.introDelayMs + "ms"
+                        + (track.inferredOffset ? " (binary count-in estimate)" : ""));
 
                 // 舞谱人数：songdesc.tpl.ckd 的 NumCoach。1人=1倍宽度，2人=2倍，3人及以上=3倍。
                 int numCoach = 1;
@@ -20122,7 +23211,13 @@ public final class MainActivity extends Activity {
                 final int finalCoach = numCoach;
                 Log.i(TAG, "NumCoach=" + numCoach);
 
-                JSONArray a = json(ipk, ref, ".dtape.ckd").getJSONArray("Clips");
+                JSONArray a;
+                try {
+                    a = json(ipk, ref, ".dtape.ckd").getJSONArray("Clips");
+                } catch (Exception failure) {
+                    String reason = failure.getMessage();
+                    throw new IOException("无法读取动作舞谱：" + ref.name + " / .dtape.ckd · " + reason, failure);
+                }
                 ArrayList<Clip> parsed = new ArrayList<>();
                 for (int i = 0; i < a.length(); i++) {
                     JSONObject c = a.getJSONObject(i);
@@ -20146,11 +23241,20 @@ public final class MainActivity extends Activity {
                 for (int i = 0; i < a.length(); i++) {
                     JSONObject c = a.getJSONObject(i);
                     if (!"MotionClip".equals(c.optString("__class")) || c.optInt("IsActive", 1) == 0) continue;
-                    int coach = c.optInt("CoachId", 0);
+                    // 同一舞者的手持和摄像头动作可能同拍开始、持续时间不同，必须先分轨再去重。
+                    int moveType = c.optInt("MoveType", -1);
+                    if (moveType < 0) {
+                        String path = c.optString("ClassifierPath", "").toLowerCase(java.util.Locale.ROOT);
+                        moveType = path.endsWith(".gesture") || path.endsWith(".gesture.ckd") ? 1 : 0;
+                    }
+                    if (moveType != (useCamera ? 1 : 0)) continue;
+                    int coach = c.optInt("CoachId", slotsCoach==1 ? 0 : -1);
                     if (coach < 0 || coach >= slotsCoach) continue;
                     double tick = c.optDouble("StartTime", 0), dur = c.optDouble("Duration", 0);
+                    if(!(dur>0) || !c.has("StartTime"))continue;
                     long start = Math.round(toMs(tick, times));
                     long end = Math.round(toMs(tick + dur, times));
+
                     // 开场保护期内的评分槽不计分也不判定，与动作图隐藏保持一致
                     if (start < SONG_INTRO_SKIP_MS) continue;
                     // 判定点回到动作段正中心 0.5：这是用户实测 Blue 满分的点。
@@ -20166,11 +23270,74 @@ public final class MainActivity extends Activity {
                     s.windowMs = Math.max(1, end - start);
                     s.grade = null;
                     s.gold = c.optInt("GoldMove", 0) == 1; // 黄金动作标记
+                    s.classifier=c.optString("ClassifierPath","").toLowerCase(Locale.ROOT);
                     slots.get(coach).add(s);
                 }
+                // Choose one source before assigning any classifier to this round.
+                CameraPoseReference preferredPose=null;
+                if(useCamera&&selectedCameraRole<slots.size()){
+                    try{
+                        preferredPose=loadCameraPoseReference(ipk,ref,selectedCameraRole,slots.get(selectedCameraRole));
+                    }catch(Exception bad){
+                        Log.w(TAG,"camera reference unavailable for "+ref.idxId+"; trying package gestures",bad);
+                    }
+                }
+                final CameraPoseReference loadedCameraReference=preferredPose;
+                boolean hasModels=false;
+                if(loadedCameraReference==null&&(tryModels||(useCamera&&ipk!=null))){
+                    java.util.HashMap<String,Ipk.Entry> files=new java.util.HashMap<>();
+                    String suffix=useCamera?".gesture":".msm";
+                    String platform=useCamera?"/durango/":"/wiiu/";
+                    for(Ipk.Entry e:ipk.entries){
+                        String path=e.path.toLowerCase(Locale.ROOT);
+                        if(path.endsWith(".ckd"))path=path.substring(0,path.length()-4);
+                        if(!path.endsWith(suffix))continue;
+                        files.put(path,e);
+                        if(path.contains(platform))files.put(path.replace(platform,"/"),e);
+                    }
+                    java.util.HashMap<String,ClipJudge> cache=new java.util.HashMap<>();
+                    int budget=8*1024*1024;
+                    for(int role=0;role<slots.size();role++){
+                        if(useCamera&&role!=selectedCameraRole)continue;
+                        ArrayList<ScoreSlot> roleSlots=slots.get(role);
+                        boolean complete=!roleSlots.isEmpty();
+                        for(ScoreSlot slot:roleSlots){
+                            String key=slot.classifier;
+                            if(key.endsWith(".ckd"))key=key.substring(0,key.length()-4);
+                            if(!cache.containsKey(key)){
+                                Ipk.Entry e=files.get(key);
+                                try{
+                                    if(e==null||e.size<=0||e.size>131072||e.size>budget)throw new IOException("missing or oversized");
+                                    budget-=(int)e.size;
+                                    cache.put(key,ClipJudge.parse(ipk.read(e,131072),useCamera));
+                                }catch(Exception ex){
+                                    Log.w(TAG,"classifier fallback "+key+" "+ex);
+                                    cache.put(key,null);
+                                }
+                            }
+                            slot.model=cache.get(key);
+                            if(slot.model==null){complete=false;break;}
+                        }
+                        if(!complete){for(ScoreSlot slot:roleSlots)slot.model=null;}
+                        else hasModels=true;
+                    }
+                }
+                if(useCamera)Log.i(TAG,"camera score source="+(loadedCameraReference!=null?"camera_pose":hasModels?"gesture":"missing")+" map="+ref.idxId+" coach="+selectedCameraRole);
+                if(useCamera&&!hasModels){
+                    if(loadedCameraReference==null)throw new IOException("缺少兼容的摄像头分类器和姿态参考");
+                    for(int role=0;role<slots.size();role++){
+                        java.util.Iterator<ScoreSlot> it=slots.get(role).iterator();
+                        while(it.hasNext()){
+                            ScoreSlot q=it.next();
+                            if(!loadedCameraReference.covers(role,q.centerMs-q.windowMs/2,q.centerMs+q.windowMs/2))it.remove();
+                        }
+                    }
+                }
+                Log.i(TAG,"classifier experimental="+hasModels+" camera="+useCamera);
                 for (ArrayList<ScoreSlot> list : slots) Collections.sort(list, (x, y) -> Long.compare(x.centerMs, y.centerMs));
                 Log.i(TAG, "SCORE slots=" + slots.size() + " counts=" + slots.get(0).size()
                         + (slots.size() > 1 ? ("/" + slots.get(1).size()) : ""));
+                if(useCamera&&(selectedCameraRole>=slots.size()||slots.get(selectedCameraRole).isEmpty()))throw new IOException("该舞者没有可用的摄像头姿态参考");
                 final ArrayList<ArrayList<ScoreSlot>> finalSlots = slots;
 
                 // 相邻动作的时间间隔（中位数），用于把动作提示按等间距槽位排布，
@@ -20209,9 +23376,13 @@ public final class MainActivity extends Activity {
                     parsedLines = buildLines(parsedLyrics);
                 } catch (Exception ignored) {}
 
+                reportSongLoad(token, 60);
                 byte[] introWav = null;
                 try { introWav = ipk.read(entry(ipk, ref, "_intro.wav.ckd"), 4_000_000); }
                 catch (Exception ignored) {}
+                final Map<String, byte[]> prefetched = ref.smb != null
+                        ? prefetchPictoData(ipk, parsed) : Collections.emptyMap();
+                reportSongLoad(token, 80);
                 final Ipk opened = ipk;
                 final ArrayList<Line> finalLines = parsedLines;
                 final byte[] finalIntro = introWav;
@@ -20221,22 +23392,27 @@ public final class MainActivity extends Activity {
                 ui.post(() -> {
                     if (token != generation) { try { opened.close(); } catch (Exception ignored) {} return; }
                     archive = opened;
+                    prefetchedPictos = prefetched;
                     markers = times;
                     clips = parsed;
                     // 评分：装载真实评分槽，等主歌 beginSong() 才开始判定
                     if (!simDemoOn || simPlayers.isEmpty()) initSimPlayers();
                     gameSlots.clear();
+                    experimentalRound=false;cameraRound=useCamera;cameraPoseReference=loadedCameraReference;clearCameraPoseHistory();
                     int scorePlayers = simPlayers.isEmpty() ? finalSlots.size() : simPlayers.size();
                     for (int i = 0; i < scorePlayers; i++) {
-                        int srcCoach = 0;
+                        int srcCoach = -1;
                         if (i < simPlayers.size()) {
                             int c = simPlayers.get(i).coach;
                             if (c >= 0 && c < finalSlots.size()) srcCoach = c;
                         } else if (i < finalSlots.size()) srcCoach = i;
+                        if(useCamera&&i==0){srcCoach=selectedCameraRole;cameraReferenceCoach=srcCoach;}
                         ArrayList<ScoreSlot> copy = new ArrayList<>();
-                        for (ScoreSlot s : finalSlots.get(srcCoach)) {
+                        if(srcCoach>=0 && srcCoach<finalSlots.size()) for (ScoreSlot s : finalSlots.get(srcCoach)) {
                             ScoreSlot n = new ScoreSlot();
                             n.centerMs = s.centerMs; n.windowMs = s.windowMs; n.gold = s.gold; n.grade = s.grade;
+                            n.model=s.model;n.classifier=s.classifier;
+                            if(n.model!=null)experimentalRound=true;
                             copy.add(n);
                         }
                         gameSlots.add(copy);
@@ -20276,7 +23452,7 @@ public final class MainActivity extends Activity {
                     if (startDelay > 0) ui.postDelayed(doStart, startDelay); else doStart.run();
                 });
                 ipk = null;
-            } catch (Exception e) { error("歌曲准备失败", e); }
+            } catch (Exception | OutOfMemoryError e) { playbackError(token, "歌曲准备失败", e); }
             finally { if (ipk != null) try { ipk.close(); } catch (Exception ignored) {} }
         });
     }
@@ -20297,7 +23473,7 @@ public final class MainActivity extends Activity {
      * （本机 VP9 只有 OMX.google.vp9.decoder 软解，会自然回退到它）。
      * 解码设置：mode 0/1=硬解优先；mode 2=软解优先。
      */
-    private ExoPlayer buildVideoPlayer() {
+    private ExoPlayer buildVideoPlayer(boolean remote) {
         int mode = decodeMode();
         final boolean preferHardware = mode != 2; // 0 自动、1 硬解优先，都把硬解排前
         DefaultRenderersFactory rf = new DefaultRenderersFactory(this);
@@ -20322,7 +23498,12 @@ public final class MainActivity extends Activity {
                 return out;
             }
         });
-        ExoPlayer p = new ExoPlayer.Builder(this).setRenderersFactory(rf).build();
+        ExoPlayer.Builder builder = new ExoPlayer.Builder(this).setRenderersFactory(rf);
+        if (remote) builder.setLoadControl(new androidx.media3.exoplayer.DefaultLoadControl.Builder()
+                .setBufferDurationsMs(12000, 24000, 6000, 8000)
+                .setTargetBufferBytes(24 * 1024 * 1024)
+                .setPrioritizeTimeOverSizeThresholds(false).build());
+        ExoPlayer p = builder.build();
         // 视频只出画面（音量恒为 0），声音由独立的主音频播放器负责。
         // 关键：让视频播放器不处理音频焦点（第二参 false），否则国产电视上它会抢占
         // 焦点，导致后起的主音频（尤其 ExoPlayer 回退）被压制而完全没声音。
@@ -20330,13 +23511,27 @@ public final class MainActivity extends Activity {
         p.setAudioAttributes(new AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), false);
         p.setVolume(0f);
+        p.setTrackSelectionParameters(p.getTrackSelectionParameters().buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true).build());
+        p.addAnalyticsListener(new androidx.media3.exoplayer.analytics.AnalyticsListener() {
+            @Override public void onVideoDecoderInitialized(EventTime time, String decoder,
+                    long initializedAtMs, long initializationDurationMs) {
+                Log.i(TAG, "VIDEO DECODER " + decoder + " init=" + initializationDurationMs + "ms");
+            }
+
+            @Override public void onDroppedVideoFrames(EventTime time, int count, long elapsedMs) {
+                Log.w(TAG, "VIDEO DROPPED frames=" + count + " interval=" + elapsedMs + "ms");
+            }
+        });
         return p;
     }
 
     /** 主音频播放抽象：正常设备用系统 MediaPlayer；系统打不开 Ogg（部分 Amlogic 电视裁剪了
      *  系统 MediaExtractor 的 Ogg 容器支持）时回退 Media3 ExoPlayer（自带 Ogg 解析，不依赖系统提取器）。
      *  两个实现对调用方暴露同一组方法，评分时钟 getCurrentPosition() 语义保持完全一致。 */
-    private interface AudioHandle {
+    interface AudioHandle {
+        void rate(float speed);
+        default android.media.AudioDeviceInfo route(){return null;}
         int getCurrentPosition();
         int getDuration();               // 歌曲总时长(ms)，运动模式浮层据此在结束前2秒淡出
         void start();
@@ -20352,8 +23547,10 @@ public final class MainActivity extends Activity {
     private static final class MpAudio implements AudioHandle {
         private final MediaPlayer mp;
         MpAudio(MediaPlayer mp) { this.mp = mp; }
+        @Override public android.media.AudioDeviceInfo route(){return mp.getRoutedDevice();}
         @Override public int getCurrentPosition() { return mp.getCurrentPosition(); }
         @Override public int getDuration() { try { return mp.getDuration(); } catch (Exception e) { return 0; } }
+        public void rate(float speed){mp.setPlaybackParams(mp.getPlaybackParams().setPitch(1f).setSpeed(speed));}
         @Override public void start() { mp.start(); }
         @Override public void pause() { mp.pause(); }
         @Override public boolean isPlaying() { return mp.isPlaying(); }
@@ -20371,6 +23568,7 @@ public final class MainActivity extends Activity {
         ExoAudio(ExoPlayer exo) { this.exo = exo; }
         @Override public int getCurrentPosition() { return (int) exo.getCurrentPosition(); }
         @Override public int getDuration() { long d = exo.getDuration(); return d < 0 ? 0 : (int) d; }
+        public void rate(float speed){exo.setPlaybackParameters(new androidx.media3.common.PlaybackParameters(speed,1f));}
         @Override public void start() { exo.setPlayWhenReady(true); }
         @Override public void pause() { exo.setPlayWhenReady(false); }
         @Override public boolean isPlaying() { return exo.isPlaying(); }
@@ -20553,7 +23751,7 @@ public final class MainActivity extends Activity {
 
     private void startPlayback(SongRef ref, Ipk.Entry videoEntry, Ipk.Entry audioEntry, byte[] introWav) {
         songLoading = false; // 准备页结束，下面进入真正的播放页
-        fadeOutSongPreview(); // ★歌曲已加载出来→此刻才淡出预览（400ms），不恢复BGM直接接游戏音乐
+        // Keep preparation audio until the actual video is ready.
         scoreSubmitDone = false; // ★成绩网站：新一局重置提交标记
         playbackEnterMs = System.currentTimeMillis();
         // 运动计时起点：与播放页同步起算，暂停时累计扣除，结算时落一条运动记录。
@@ -20577,7 +23775,7 @@ public final class MainActivity extends Activity {
         sportHudShowAtMs = 0L; // 浮层淡入起点就地重算：第一帧绘制时才起算，保证完整2秒淡入
         // 进入播放画面 3 秒后，主题 BGM 才开始淡出（BGM 播放进度不重置）。
         ui.removeCallbacks(bgmFadeOutAfterEnter);
-        ui.postDelayed(bgmFadeOutAfterEnter, 3000);
+        // The ready callback fades audio out once video buffering has completed.
         active = true;
         releasingVideo = false; // 新一局开始：视频错误要正常提示，不再抑制
         songStarted = false;
@@ -20605,6 +23803,29 @@ public final class MainActivity extends Activity {
         frame.addView(texture, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         timeline = new TimelineView();
         frame.addView(timeline, new FrameLayout.LayoutParams(-1, -1));
+        if(cameraRound && cameraDotsInGame){
+            // Transparent display list with its own vsync cadence, independent of lyrics.
+            frame.addView(new View(this){
+                long previous,report;int draws;long worst;
+                @Override protected void onDraw(Canvas canvas){
+                    if(!isAttachedToWindow()||this.getParent()!=frame)return;
+                    postInvalidateOnAnimation();
+                    if(!active||!cameraDotsInGame||!cameraRound||cameraSessionToken==0||!songStarted||showPause){
+                        previous=report=0;draws=0;worst=0;return;
+                    }
+                    float w=getWidth(),h=getHeight();
+                    drawCameraFigure(canvas,w*.05f-h*.0425f,h*(sportModeOn?.455f:.625f),h*.23f,h*.23f,accentColor,true);
+                    long now=SystemClock.elapsedRealtime();
+                    if(previous!=0)worst=Math.max(worst,now-previous);
+                    previous=now;draws++;
+                    if(report==0)report=now;
+                    if(now-report>=5000){
+                        Log.i(TAG,"HUD render fps="+(draws*1000L/(now-report))+" longestGapMs="+worst);
+                        draws=0;worst=0;report=now;
+                    }
+                }
+            },new FrameLayout.LayoutParams(-1,-1));
+        }
 
         // 三明治结构（下→上）：游戏视频 → 歌词/logo(timeline) → 游戏背景遮罩 → 封面文字。
         // 不再用黑色遮挡：遮罩画的是选角页已加载好的游戏背景，视频就绪后从中间向两边化开。
@@ -20641,18 +23862,22 @@ public final class MainActivity extends Activity {
         // 进入游戏：释放准备页的背景视频播放器（视图即将被替换）
         if (bgView != null) { bgView.release(); bgView = null; }
         setContentView(frame);
+        songLoadStage=Math.max(songLoadStage,85);mountSongLoadProgress(frame);
         // 视频/音乐还没就绪时也要重绘：先让版本 logo 进入播放即显示。
         ui.removeCallbacks(introFrameTick);
         ui.post(introFrameTick);
 
         final int token = generation;
         texture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            private ExoPlayer outputPlayer;
+            private Surface attachedOutput;
             public void onSurfaceTextureAvailable(SurfaceTexture st, int width, int height) {
-                final ExoPlayer video = buildVideoPlayer();
+                final ExoPlayer video = buildVideoPlayer(ref.smb != null || isWebDavRef(ref));
                 // 直接把已经就绪的 surface 交给 ExoPlayer。若用 setVideoTextureView()，
                 // ExoPlayer 会替换 TextureView 的 SurfaceTextureListener，而此时
                 // onSurfaceTextureAvailable 已经发生过，新监听器收不到回调 => 视频黑屏。
                 videoOutput = new Surface(st);
+                outputPlayer=video; attachedOutput=videoOutput;
                 video.setVideoSurface(videoOutput);
                 video.setVolume(0f);
                 media.execute(() -> {
@@ -20698,16 +23923,18 @@ public final class MainActivity extends Activity {
                                 closeQuietly(vsrc); closeQuietly(asrc); closeQuietly(isrc);
                                 deleteTemp(audioTmp[0]); deleteTemp(introTmp[0]);
                                 if (active && token == generation && a == null)
-                                    error("播放准备失败", audioErr[0] != null ? audioErr[0]
+                                    playbackError(token, "播放准备失败", audioErr[0] != null ? audioErr[0]
                                             : new IOException("音频解码失败(系统播放器与 ExoPlayer 均不支持)"));
                                 return;
                             }
                             videoSource = vsrc; audioSource = asrc; audio = a; exoPlayer = video;
                             audioTempFile = audioTmp[0]; introTempFile = introTmp[0];
                             a.setOnEnd(() -> {
-                                if (!active) return;
-                                if (enjoyMode) { ui.post(MainActivity.this::afterScore); return; }
-                                ui.post(MainActivity.this::finishGameAndScore);
+                                ui.postDelayed(() -> {
+                                    if (!active || token != generation || video != exoPlayer) return;
+                                    if (enjoyMode) afterScore();
+                                    else finishGameAndScore();
+                                }, castRoundAudioDelayMs);
                             });
                             DataSource.Factory factory = () -> new ExoVideo.Adapter(vsrc);
                             MediaSource mediaSource = new ProgressiveMediaSource.Factory(factory)
@@ -20716,6 +23943,15 @@ public final class MainActivity extends Activity {
                                 public void onPlaybackStateChanged(int state) {
                                     Log.i(TAG, "Exo state=" + state + " pos=" + video.getCurrentPosition()
                                             + " buffered=" + video.getBufferedPercentage());
+                                    if (active && songStarted && video == exoPlayer && audio != null && !playPaused) {
+                                        if (state == Player.STATE_BUFFERING && audio.isPlaying()) {
+                                            videoBufferingPausedAudio = true;
+                                            audio.pause();
+                                        } else if (state == Player.STATE_READY && videoBufferingPausedAudio) {
+                                            videoBufferingPausedAudio = false;
+                                            audio.start();
+                                        }
+                                    }
                                     // 视频就绪后从 0 开始播放，完整保留前奏（前奏音 wav 同步起播）。
                                     if (state == Player.STATE_READY && active && !songStarted && !introJumpDone) {
                                         jumpToIntroStart(video);
@@ -20736,16 +23972,17 @@ public final class MainActivity extends Activity {
                                     }
                                 }
                                 public void onPlayerError(PlaybackException e) {
-                                    if (releasingVideo) {
+                                    if (releasingVideo || token != generation || video != exoPlayer) {
                                         Log.w(TAG, "Exo ERROR ignored during release: " + e.errorCode);
                                         return; // 播完/退出释放解码器时的错误，属正常清理，不提示用户
                                     }
                                     Log.e(TAG, "Exo ERROR code=" + e.errorCode + " : " + e.getMessage(), e);
-                                    error("视频播放失败", e);
+                                    playbackError(token, "视频播放失败", e);
                                 }
                             });
                             video.setMediaSource(mediaSource);
                             video.prepare();
+                            reportSongLoad(token,90);
                             // 视频先就绪但先不播：jumpToIntroStart() 会从 0 起播，完整保留前奏。
                             video.setPlayWhenReady(false);
                             // 前奏 wav 是游戏自带的前奏音乐，与视频同从 0 起播、严格对齐。
@@ -20768,7 +24005,7 @@ public final class MainActivity extends Activity {
                                 });
                             }
                         });
-                    } catch (Exception e) {
+                    } catch (Exception | OutOfMemoryError e) {
                         // ExoPlayer 必须在创建它的主线程访问。此处在 media 后台线程，
                         // 直接 release 会抛 IllegalStateException: Player is accessed on the wrong thread
                         // （旧版 0.1003 崩溃栈：pool-2-thread-1 → ExoPlayerImpl.release）。
@@ -20777,12 +24014,19 @@ public final class MainActivity extends Activity {
                         if (ip != null) ip.release();
                         closeQuietly(vs); closeQuietly(as); closeQuietly(is);
                         deleteTemp(audioTmp[0]); deleteTemp(introTmp[0]);
-                        error("播放准备失败", e);
+                        playbackError(token, "播放准备失败", e);
                     }
                 });
             }
             public void onSurfaceTextureSizeChanged(SurfaceTexture st, int width, int height) {}
-            public boolean onSurfaceTextureDestroyed(SurfaceTexture st) { return true; }
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
+                if(outputPlayer!=null && attachedOutput!=null && attachedOutput.isValid()){
+                    try{outputPlayer.clearVideoSurface(attachedOutput);}
+                    catch(IllegalStateException released){Log.d(TAG,"Video output already released");}
+                }
+                outputPlayer=null; attachedOutput=null;
+                return true;
+            }
             public void onSurfaceTextureUpdated(SurfaceTexture st) {}
         });
     }
@@ -20802,8 +24046,17 @@ public final class MainActivity extends Activity {
         // 演示模式：选角页已分配好玩家则沿用；为空时兜底分配一次。
         if (simPlayers.isEmpty()) initSimPlayers();
         // 判定诊断归零：每首歌从头统计，便于 HUD 观察挥手→判定是否走通
+        java.util.Arrays.fill(diagMagActive,false);
         diagShakeStarts = 0; diagJudges = 0; diagFramesScored = 0;
-        synchronized (judgeLogBuf) { judgeLogBuf.setLength(0); }
+        synchronized (judgeLogBuf) {
+            judgeRoundId=System.currentTimeMillis()+"_"+java.util.UUID.randomUUID(); judgeLogBuf.setLength(0);
+            if(cameraRound){
+                File base=getExternalFilesDir(null);
+                poseLog.start(base==null?getFilesDir():base,judgeRoundId);
+            }
+            judgeLogBuf.append("castDelayMs=").append(castRoundAudioDelayMs).append(" players=").append(simPlayers.size()).append('\n');
+            for(SimPlayer sp:simPlayers)judgeLogBuf.append("input=").append(sp.src).append(" coach=").append(sp.coach).append(" track=").append(sp.scoreSlot).append('\n');
+        }
         songFadeStart = System.currentTimeMillis();
         // 前奏阶段的 logo/歌词淡入重绘到此结束，后续交给 vsync frameCallback。
         ui.removeCallbacks(introFrameTick);
@@ -20838,7 +24091,7 @@ public final class MainActivity extends Activity {
         if (ds != null) try { ds.close(); } catch (Exception ignored) {}
     }
 
-    // 每帧（vsync）只做重绘，位置由 onDraw 实时取 audio.getCurrentPosition()，
+    // 已校准的独立投屏按视频计时，普通模式按音频计时。
     // 动作提示因此和屏幕刷新同步，彻底消除 50ms 轮询造成的滑动顿挫。
     private int frameTickCount;
     private final Choreographer.FrameCallback frameCallback = new Choreographer.FrameCallback() {
@@ -20847,9 +24100,16 @@ public final class MainActivity extends Activity {
             try {
                 // 主线程刷新音频时钟缓存：判定线程(onGameFrame)只读 volatile，
                 // 兼容 ExoPlayer 的主线程约束（正常 MediaPlayer 路径行为不变）。
-                if (audio.isPlaying()) {
-                    audioClockMs = audio.getCurrentPosition();
+                boolean master=videoMaster();
+                // Calibrated casting uses the video clock. MediaPlayer position and speed
+                // operations are synchronous Binder calls and can block both displays.
+                boolean fixedRate=master && audio instanceof MpAudio;
+                if (fixedRate ? (!playPaused && !videoBufferingPausedAudio && exoPlayer.isPlaying()) : audio.isPlaying()) {
+                    int musicMs=fixedRate?0:audio.getCurrentPosition();
+                    int videoMs=master?videoSongMs():0;
+                    audioClockMs = Math.max(0,master?videoMs-roundVideoLag:musicMs-castRoundAudioDelayMs);
                     clockReadAt = SystemClock.elapsedRealtime();
+                    if(master&&!fixedRate)syncCastMusic(clockReadAt,videoMs,musicMs);
                     // 漏判补判遍历全部评分槽，不必每帧做：降到约每 3 帧(20Hz)一次，
                     // 判定窗口以百毫秒计，20Hz 足够及时，老电视上明显减轻主线程负担。
                     if ((++frameTickCount % 3) == 0) checkMissedSlots(audioClockMs);
@@ -20868,8 +24128,8 @@ public final class MainActivity extends Activity {
         public void run() {
             if (!active || !songStarted || audio == null) return;
             try {
-                if (audio.isPlaying()) {
-                    int position = audio.getCurrentPosition();
+                if (videoMaster()?exoPlayer.isPlaying():audio.isPlaying()) {
+                    int position = videoMaster()?videoSongMs():audio.getCurrentPosition();
                     // 预加载窗口：提前 6000ms，早于任何进场提前量，
                     // 保证图在画面外时已解码完，不再出现"从画面外追赶判定线"。
                     int aheadMs = PICTO_AHEAD_MS;
@@ -20906,40 +24166,41 @@ public final class MainActivity extends Activity {
         return Bitmap.createBitmap(src, left, top, right - left, bottom - top);
     }
 
-    /** 只裁掉四周透明边，保留整张动作图（蓝+粉两人 + 箭头装饰）的完整内容。 */
-    private Bitmap trimTransparent(Bitmap src) {
-        int w = src.getWidth(), h = src.getHeight();
-        int[] pixels = new int[w * h];
-        src.getPixels(pixels, 0, w, 0, 0, w, h);
-        int minX = w, minY = h, maxX = -1, maxY = -1;
-        for (int y = 0; y < h; y++) {
-            for (int x = 0; x < w; x++) {
-                if (((pixels[y * w + x] >>> 24) & 255) > 12) {
-                    if (x < minX) minX = x;
-                    if (x > maxX) maxX = x;
-                    if (y < minY) minY = y;
-                    if (y > maxY) maxY = y;
-                }
-            }
+    private Map<String, byte[]> prefetchPictoData(Ipk ipk, List<Clip> songClips) {
+        Map<String, Ipk.Entry> entries = new LinkedHashMap<>();
+        for (Clip clip : songClips) {
+            if (entries.containsKey(clip.path)) continue;
+            try { entries.put(clip.path, ipk.find(clip.path + ".ckd")); }
+            catch (Exception ignored) {}
         }
-        if (maxX < 0) return src;
-        int pad = 4;
-        int left = Math.max(0, minX - pad), top = Math.max(0, minY - pad);
-        int right = Math.min(w, maxX + pad + 1), bottom = Math.min(h, maxY + pad + 1);
-        return Bitmap.createBitmap(src, left, top, right - left, bottom - top);
+        List<Map.Entry<String, Ipk.Entry>> ordered = new ArrayList<>(entries.entrySet());
+        Collections.sort(ordered, (a, b) -> Long.compare(a.getValue().offset, b.getValue().offset));
+        Map<String, byte[]> result = new HashMap<>();
+        long total = 0;
+        for (Map.Entry<String, Ipk.Entry> item : ordered) {
+            Ipk.Entry entry = item.getValue();
+            if (entry.size > 4_000_000 || total + entry.size > 8 * 1024 * 1024) continue;
+            try {
+                byte[] data = ipk.read(entry, 4_000_000);
+                result.put(item.getKey(), data);
+                total += data.length;
+            } catch (Exception ignored) {}
+        }
+        Log.i(TAG, "PICTO preloaded " + result.size() + " images, bytes=" + total);
+        return result;
     }
 
     private void loadPicto(String path) {
-        if (!pendingImages.add(path)) return;
+        if (archive == null || !pendingImages.add(path)) return;
         final Ipk current = archive;
+        final byte[] cached = prefetchedPictos.get(path);
         pictoWork.execute(() -> {
             try {
-                Ipk.Entry e = current.find(path + ".ckd");
+                byte[] data = cached != null ? cached : current.read(current.find(path + ".ckd"), 4_000_000);
                 // 缩略解码：BC3 在解码阶段就按 1/4 出图（256x128），不再先分配全尺寸 1024x512
                 // 的 2MB int[] + 2MB Bitmap——那是视频播放时 OOM 的真凶。
-                Bitmap big = decodeArt(current.read(e, 4_000_000), true);
-                // 统一到 256 宽：BC3 缩略后已是 256 宽会跳过；PNG（inSampleSize=2 后 512 宽）会缩到 256，
-                // 保证两种格式 rawH 一致。绘制比例 k=figureH/rawH 同比缩放，最终显示大小完全不变。
+                Bitmap big = decodeArt(data, true);
+                // 限制解码后的位图宽度，减少动作提示缓存的内存占用。
                 final int MAXW = 256;
                 if (big.getWidth() > MAXW) {
                     int nw = MAXW;
@@ -20948,23 +24209,20 @@ public final class MainActivity extends Activity {
                     big.recycle();
                     big = small;
                 }
-                // 采样后画布高度（裁透明边之前），作为固定放大基准；所有 pictogram 一致。
-                final int rawH = big.getHeight();
-                Log.i(TAG, "PICTO RAW " + rawH + "x" + big.getWidth() + " path=" + path);
-                Bitmap whole = trimTransparent(big);
-                if (whole != big) big.recycle();
-                final Bitmap image = whole;
+                final Bitmap image = big;
                 ui.post(() -> {
-                    pendingImages.remove(path);
+                    if (current == archive) pendingImages.remove(path);
                     if (active && current == archive) {
                         if (image.getHeight() > 0)
                             pictoAspect = Math.max(pictoAspect, (float) image.getWidth() / image.getHeight());
-                        // 固定基准：原始纹理高度，所有 pictogram 一致，不随异步加载顺序变化。
-                        if (pictoRawH <= 0) pictoRawH = rawH;
-                        images.put(path, image); timeline.invalidate();
+                        images.put(path, image);
+                        if (timeline != null) timeline.invalidate();
                     } else image.recycle();
                 });
-            } catch (Exception e) { ui.post(() -> pendingImages.remove(path)); }
+            } catch (Exception | OutOfMemoryError e) {
+                if (e instanceof OutOfMemoryError) Log.w(TAG, "动作图内存不足 " + path, e);
+                ui.post(() -> { if (current == archive) pendingImages.remove(path); });
+            }
         });
     }
 
@@ -21195,7 +24453,7 @@ public final class MainActivity extends Activity {
             int pos = 0;
             boolean audioReady = false;
             if (audio != null) {
-                try { pos = audio.getCurrentPosition(); audioReady = true; }
+                try { pos = videoMaster()?videoSongMs():audio.getCurrentPosition(); audioReady = true; }
                 catch (IllegalStateException ignored) {}
             }
             float w = getWidth(), h = getHeight();
@@ -21203,7 +24461,9 @@ public final class MainActivity extends Activity {
             float beatMs = markers.length > 1 ? (float) (markers[1] - markers[0]) : 500f;
             if (beatMs < 100 || beatMs > 2000) beatMs = 500f;
             float line = w * 0.66f;
-            float figureH = h * theme.figureHeightRatio * (figureScale() / 100f), lineY = h * theme.lineYRatio; // 人物大小/判定线位置由皮肤 figure 段配置（缺省 0.18/0.945），倍率按界面设置
+            // 皮肤高度适用于完整动作图画布，包括素材自带的透明留白。
+            float figureH = h * theme.figureHeightRatio * (figureScale() / 100f);
+            float lineY = h * theme.lineYRatio;
             // 节拍脉冲：1=拍点最亮，逐渐衰减到 0。白色渐变与彩色线共用，跟着节奏闪烁。
             float phase = (pos % beatMs) / beatMs;
             float pulse = 1f - phase;
@@ -21292,11 +24552,11 @@ public final class MainActivity extends Activity {
                 c.save();
                 // 裁剪区只限制动作图绘制在右下区域，绝不能切到图本身。
                 // 旧版左边界写死 w*0.5：多人歌曲判定线因白线120%左移到约0.608w，
-                // 图过线后原地淡出并放大12%，左边缘越过 w*0.5 被硬切出一条直线（用户实测5人歌曲明显）。
+                // 宽图的左边缘可能越过 w*0.5，裁剪范围要完整包住判定线处的提示图。
                 // 改为跟随判定线/图尺寸动态留白：按最大图宽/图高反推，保证任何淡出帧都不被裁。
-                float maxDrawW = figureH * (pictoAspect > 0 ? pictoAspect : 1.6f) * 1.12f * 1.12f;
+                float maxDrawW = figureH * (pictoAspect > 0 ? pictoAspect : 1.6f);
                 float clipLeft = Math.max(0f, Math.min(w * 0.5f, line - maxDrawW * 0.5f - dp(8)));
-                float clipTop = Math.max(0f, Math.min(h * 0.68f, lineY - figureH * 1.12f - dp(8)));
+                float clipTop = Math.max(0f, Math.min(h * 0.68f, lineY - figureH - dp(8)));
                 c.clipRect(clipLeft, clipTop, w, h);
                 for (int q = vis - 1; q >= 0; q--) { // 远→近：索引大的 delta 大、更靠右
                     int j = visibleClips[q];
@@ -21307,12 +24567,9 @@ public final class MainActivity extends Activity {
                     double delta = arriveMs - pos;
                     // 淡化按真实时间：越过红线后用同一 fadeMs 淡出，速度一致。
                     double over = -delta;
-                    float grow = over > 0 ? (float) Math.min(1, over / fadeMs) : 0f;
-                    // 固定放大比例：figureH / pictoRawH。pictoRawH 是原始纹理画布高度，所有 pictogram 一致。
-                    float refH = pictoRawH > 0 ? pictoRawH : image.getHeight();
-                    float k = figureH / refH * (1 + 0.12f * grow);
-                    float drawH = image.getHeight() * k;
-                    float drawW = image.getWidth() * k;
+                    float fade = over > 0 ? (float) Math.min(1, over / fadeMs) : 0f;
+                    // 按完整画布比例绘制，保留半身动作和多人站位的原始构图。
+                    float drawW = figureH * image.getWidth() / image.getHeight();
                     // 正常解码的图：统一从画面外 offX 用固定速度 pxPerMs 匀速滑到判定线。
                     // 晚到图（首次可画时匀速位置已进画面）：恢复"按剩余时间滑完行程"的老方案——
                     // 从 offX 出发、在 clip.start 准时到线。用户确认这样即使看着像"追上来"也可以，
@@ -21331,9 +24588,9 @@ public final class MainActivity extends Activity {
                     } else {
                         x = line + (float) Math.max(0, delta) * pxPerMs; // 原匀速
                     }
-                    paint.setAlpha((int) (255 * (1 - grow)));
+                    paint.setAlpha((int) (255 * (1 - fade)));
                     // 复用 RectF，避免每帧每张图都 new 一个对象触发 GC（密集歌一屏多张时尤其明显）
-                    pictoRect.set(x - drawW / 2, lineY - drawH, x + drawW / 2, lineY);
+                    pictoRect.set(x - drawW / 2, lineY - figureH, x + drawW / 2, lineY);
                     c.drawBitmap(image, null, pictoRect, paint);
                 }
                 paint.setAlpha(255);
@@ -21373,7 +24630,7 @@ public final class MainActivity extends Activity {
             // msToLyric > 4000 全亮；4000→3000 淡出；之后完全消失（歌词接管）。
             if (msToLyric > 0f) {
                 Bitmap verBmp = playOriginal > 0 ? iconCache.get(verLogoRel(playOriginal)) : null;
-                if (verBmp == null) verBmp = iconCache.get("list/verlogo/jd.png");
+                if (verBmp == null) verBmp = iconCache.get("list/verlogo/dtv.png");
                 if (verBmp != null) {
                     float fadeIn = Math.min(1f, Math.max(0f,
                             (System.currentTimeMillis() - playbackEnterMs) / FADE_DUR_MS));
@@ -21427,6 +24684,7 @@ public final class MainActivity extends Activity {
             // 运动模式浮层：左侧歌词上方实时显示心率/当日燃脂/当日运动时长。
             // 进歌 2 秒淡入、结束前 2 秒淡出；文字用歌词高亮色 accentColor。
             if (sportModeOn) drawSportHud(c, w, h, pos, audioReady);
+
 
             // 白色长线 + 彩色判定线只在正式歌曲阶段出现，前奏期间让版本 logo 独占歌词位置。
             if (songStarted && audioReady) {
@@ -21601,7 +24859,7 @@ public final class MainActivity extends Activity {
                 try {
                     long beatMs = Math.max(100, Math.round(60000f / bpm));
                     long halfMs = Math.max(50, beatMs / 2L);
-                    int ap = audio.getCurrentPosition();
+                    int ap = videoMaster()?videoSongMs():audio.getCurrentPosition();
                     long halfIdx = ap / halfMs;
                     float phase = (ap % halfMs) / (float) halfMs;
                     if ((halfIdx & 1L) == 0L) heartBeat = (float) Math.sin(Math.PI * phase); // 咚
@@ -21636,7 +24894,7 @@ public final class MainActivity extends Activity {
                 sportPaint.setTextSize(numSize);
                 float wKcalNum = sportPaint.measureText(kcalNum), wTimeNum = sportPaint.measureText(timeNum);
                 sportPaint.setTextSize(unitSize);
-                float wKcalUnit = sportPaint.measureText("千卡"), wTimeUnit = sportPaint.measureText("分钟");
+                float wKcalUnit = sportPaint.measureText(viewText(this,"千卡")), wTimeUnit = sportPaint.measureText(viewText(this,"分钟"));
                 float midGap = dp(14);                                       // 两组间留白（无分隔线）
                 float leftW = iconS + gap + wLeftNum + dp(4) + wLeftUnit;
                 float rightW = iconS + gap + (hrOff ? wKcalNum : Math.max(wKcalNum, wTimeNum)) + dp(4)
@@ -21654,7 +24912,7 @@ public final class MainActivity extends Activity {
                     sportPaint.setTextSize(numSize);
                     wKcalNum = sportPaint.measureText(kcalNum); wTimeNum = sportPaint.measureText(timeNum);
                     sportPaint.setTextSize(unitSize);
-                    wKcalUnit = sportPaint.measureText("千卡"); wTimeUnit = sportPaint.measureText("分钟");
+                    wKcalUnit = sportPaint.measureText(viewText(this,"千卡")); wTimeUnit = sportPaint.measureText(viewText(this,"分钟"));
                     leftW = iconS + gap + wLeftNum + dp(4) * k + wLeftUnit;
                     rightW = iconS + gap + (hrOff ? wKcalNum : Math.max(wKcalNum, wTimeNum)) + dp(4) * k
                             + (hrOff ? wKcalUnit : Math.max(wKcalUnit, wTimeUnit));
@@ -21699,7 +24957,7 @@ public final class MainActivity extends Activity {
                     sportPaint.setTextSize(numSize);
                     drawSportText(c, kcalNum, rx, baseY, a8); rx += wKcalNum + dp(4) * (numSize / dp(24));
                     sportPaint.setTextSize(unitSize);
-                    drawSportText(c, "千卡", rx, baseY, (int) (a8 * 0.9f));
+                    drawSportText(c, viewText(this,"千卡"), rx, baseY, (int) (a8 * 0.9f));
                 } else {
                     // 心率开：卡路里/时长 5 秒滚动轮播（0~5s 卡路里，5~10s 时长）。
                     final long SLOT = 5000L, ROLL = 600L;
@@ -21723,7 +24981,7 @@ public final class MainActivity extends Activity {
                     int rollKind = showKcal ? 2 : 3;
                     String rollNum = showKcal ? kcalNum : timeNum;
                     float rollNumW = showKcal ? wKcalNum : wTimeNum;
-                    String rollUnit = showKcal ? "千卡" : "分钟";
+                    String rollUnit = showKcal ? viewText(this,"千卡") : viewText(this,"分钟");
                     float rollUnitW = showKcal ? wKcalUnit : wTimeUnit;
                     float rx = rightL;
                     drawSportIcon(c, rollKind, rx, baseY, iconS, rollA8, 1f); rx += iconS + gap;
@@ -23067,7 +26325,12 @@ public final class MainActivity extends Activity {
             // ★02:56 覆盖语义生效：删除大屏里手机库已没有的角色。
             //  原来 used 收集了却从没用，"只保留手机端"推来的库不含某角色时大屏仍留着 → 与设计初衷不符。
             //  手机推来的库是用户三选一算好的最终库：merge=两端并集(含全部大屏卡)、phone=仅手机、tv=原样大屏。
-            playerCards.removeIf(pc -> pc == null || pc.id == null || !used.contains(pc.id));
+            if (used.isEmpty()) return;
+            // Android 6 lacks Collection.removeIf and java.util.function.Predicate.
+            for (int index = playerCards.size() - 1; index >= 0; --index) {
+                PlayerCard pc = playerCards.get(index);
+                if (pc == null || pc.id == null || !used.contains(pc.id)) playerCards.remove(index);
+            }
             rebuildWorkoutFromCards();   // 统计源对齐到合并后的全量卡 history
             savePlayerCards();
             if (inSelectScreen) refreshSelectUi();
@@ -23077,7 +26340,7 @@ public final class MainActivity extends Activity {
                 rebuildHomeWithFade();
             }
             if (isFinishing() || isDestroyed()) return;
-            Toast.makeText(this, "同步中", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("同步中"), Toast.LENGTH_SHORT).show();
         } catch (Exception e) {
             Log.w(TAG, "applyCardsFromPhone: " + e);
         } finally {
@@ -23144,7 +26407,7 @@ public final class MainActivity extends Activity {
         if (atHome && !inWorkoutSub && !inSelectScreen) {
             rebuildHomeWithFade();   // 重建首页：0.5 秒淡出淡入（标签行/统计一起刷新）
         }
-        Toast.makeText(this, "玩家档案已删除：" + target.name, Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, tr("玩家档案已删除：") + target.name, Toast.LENGTH_SHORT).show();
     }
 
     /** 是否已收到过手机的手柄名单帧。没收到过时不能把已有名牌清掉（模式A从不发名单帧）。 */
@@ -23168,6 +26431,10 @@ public final class MainActivity extends Activity {
                 b.name = o.optString("name", "");
                 b.color = o.optInt("color", 0);
                 b.avatar = o.optString("avatar", "");
+                if(b.cardId==null||b.cardId.isEmpty()){
+                    String preferred=o.optString("preferredCard","");
+                    if(!preferred.isEmpty()&&findCard(preferred)!=null)b.cardId=preferred;
+                }
                 connectedPads.put(pid, b);
             }
         } catch (Exception ignored) {}
@@ -23180,6 +26447,7 @@ public final class MainActivity extends Activity {
 
     /** ★PAD版：把本机已连接的蓝牙手柄写入 connectedPads（等同手机上报名单），让 syncSelPlayersToPads 建名牌。 */
     private void syncLocalPadsToRoster() {
+        if(phoneMode())return;
         if (motion == null) return;
         java.util.List<MotionController.Pad> pads = motion.listPads();
         connectedPads.clear();
@@ -23225,7 +26493,7 @@ public final class MainActivity extends Activity {
                     if (p.name == null || p.name.isEmpty()) p.name = "舞者" + p.no;
                 }
             } else {
-                PlayerCard card = bindCardForJoin(selPlayers.size());
+                PlayerCard card = bindCardForDevice(selPlayers.size(),p.src,p.pid);
                 if (card != null) { p.cardId = card.id; p.name = card.name; p.color = card.color; p.avatar = card.avatar; }
                 else assignGuestCard(p); // ★用户12-07：首启0张，无档案发临时卡，玩出成绩才落盘
             }
@@ -23237,6 +26505,19 @@ public final class MainActivity extends Activity {
     /** 手机端手柄绑定同步：记入 pid→卡档案，选角认领时按此绑卡。 */
     private void applyPadBindFromPhone(String key, int pid, String cardId,
                                        String name, int color, String avatar) {
+        PhoneCardBind pad=connectedPads.get(pid);
+        if(pad!=null){
+            pad.cardId=cardId; pad.name=name; pad.avatar=avatar;pad.color=color;
+            if(inSelectScreen&&!simDemoOn&&cameraSessionToken==0){
+                for(SelPlayer sel:selPlayers){
+                    if(!"PAD".equals(sel.src)||sel.pid!=pid||sel.coach>=0)continue;
+                    PlayerCard c=cardId==null?null:findCard(cardId);
+                    if(c==null||cardTaken(c.id,sel.src,pid))continue;
+                    sel.cardId=c.id;sel.name=c.name;sel.color=c.color;sel.avatar=c.avatar;
+                    sel.tempCard=false;refreshSelectUi();break;
+                }
+            }
+        }
         if (cardId == null || cardId.isEmpty()) {
             phonePadBinds.remove(pid);
             return;
@@ -23248,7 +26529,7 @@ public final class MainActivity extends Activity {
 
     /** 玩家档案运动记录单行文本，与首页运动记录同格式：时间 + 时长 + 千卡 + 分数 + 心率 + 歌名。
      *  兼容旧格式（仅 [歌名,时间字符串,分数]）：缺失字段用 optXXX 的默认值。 */
-    private static String cardHistoryLine(org.json.JSONArray row, java.text.SimpleDateFormat sdf) {
+    private String cardHistoryLine(org.json.JSONArray row, java.text.SimpleDateFormat sdf) {
         String song = row.optString(0, "");
         int score = row.optInt(2, 0);
         long durMs = row.optLong(3, 0);
@@ -23256,7 +26537,7 @@ public final class MainActivity extends Activity {
         int avgHr = row.optInt(5, 0);
         long ts = row.optLong(8, 0);
         String time = ts > 0 ? sdf.format(new java.util.Date(ts)) : row.optString(1, "");
-        String line = time + "  " + workoutDurationText(durMs) + "  " + kcal + " 千卡  " + score + " 分"
+        String line = time + "  " + workoutDurationText(durMs) + "  " + kcal +  " "+tr("千卡")+"  " + score + " 分"
                 + (avgHr > 0 ? "  心率" + avgHr : "") + (song.isEmpty() ? "" : "  " + song);
         return line;
     }
@@ -23473,6 +26754,7 @@ public final class MainActivity extends Activity {
 
     /** 游戏主歌开始：对所有已连接且带陀螺仪的本机手柄启动采集，按 (PAD,padId) 查 coach 喂判定。 */
     private void startLocalPadGyro() {
+        if(phoneMode())return;
         localPadCapture = true;
         if (motion == null) return;
         java.util.List<MotionController.Pad> pads = motion.listPads();
@@ -23480,12 +26762,12 @@ public final class MainActivity extends Activity {
             if (!p.hasGyro) continue;
             final int padId = p.id;
             final String gkey = PadPrefs.padKey(p);
-            boolean ok = motion.startGyro(padId, (x, y, z) -> {
+            boolean ok = motion.startMotion(padId, (x, y, z, ax, ay, az) -> {
                 writePadGyroCache(gkey, x, y, z);
                 if (!localPadCapture || !scoringActive) return;
                 int coach = scoreSlotOf("PAD", padId);
                 if (coach < 0) return;
-                onGameFrame(coach, x, y, z);
+                onGameFrame(coach, x, y, z,0L,ax,ay,az);
             });
             localPadGyroOn.put(padId, ok);
         }
@@ -23642,6 +26924,10 @@ public final class MainActivity extends Activity {
                 && event.getAction() == KeyEvent.ACTION_DOWN
                 && key >= KeyEvent.KEYCODE_DPAD_UP && key <= KeyEvent.KEYCODE_DPAD_RIGHT) {
             return onKeyDown(key, event);
+        }
+        if (castPresentation != null && !castSettingsOpen && event.getKeyCode() != KeyEvent.KEYCODE_BACK) {
+            if (castPresentation.stage().dispatchKeyEvent(event)) return true;
+            return event.getAction() == KeyEvent.ACTION_DOWN && onKeyDown(key, event);
         }
         return super.dispatchKeyEvent(event);
     }
@@ -23800,7 +27086,7 @@ public final class MainActivity extends Activity {
         showPause = true;
         playPaused = true;
         workoutPauseStartMs = System.currentTimeMillis(); // 运动计时：开始暂停
-        flushJudgeLog(); // 暂停即落盘，供 adb pull 分析这一段的判定偏差
+        flushJudgeLog(false); // 暂停即落盘，供 adb pull 分析这一段的判定偏差
         // 暂停期间背景音乐以 30% 音量播放（歌曲声音/视频已经全部停掉）。
         bgmPlayingOnPause = true;
         fadeBgm(0.3f, 400, false);
@@ -23882,7 +27168,7 @@ public final class MainActivity extends Activity {
             }
             ImageView pauseBlinkText = new ImageView(this);
             pauseBlinkText.setScaleType(ImageView.ScaleType.FIT_END);
-            pauseBlinkText.setImageBitmap(shadowTextBitmap("暂停中", 32, Color.WHITE));
+            pauseBlinkText.setImageBitmap(shadowTextBitmap(tr("暂停中"), 32, Color.WHITE));
             LinearLayout.LayoutParams pbt = new LinearLayout.LayoutParams(-2, -2);
             pbt.leftMargin = dp(12);
             blinkBox.addView(pauseBlinkText, pbt);
@@ -23907,7 +27193,7 @@ public final class MainActivity extends Activity {
             menu.setClipChildren(false); // 高亮按钮放大后不被裁切
             for (int i = 0; i < names.length; i++) {
                 Button b = new Button(this);
-                b.setText(names[i]);
+                b.setText(tr(names[i]));
                 b.setTextSize(16);
                 b.setTextColor(new android.content.res.ColorStateList(
                         new int[][]{ {android.R.attr.state_selected}, {} },
@@ -24092,7 +27378,7 @@ public final class MainActivity extends Activity {
         // introAlignTick 是幂等的（已在播就不重复 start），重新挂上即可。
         if (!songStarted) {
             if (introPlayer != null) {
-                try { if (!introPlayer.isPlaying()) introPlayer.start(); }
+                try { ui.removeCallbacks(introAlignTick);ui.post(introAlignTick); }
                 catch (IllegalStateException ignored) {}
             }
             if (exoPlayer != null) {
@@ -24100,8 +27386,9 @@ public final class MainActivity extends Activity {
                 ui.post(musicAlignTick);
             }
         } else if (audio != null) {
-            // 正式歌曲阶段：直接恢复主音频。
-            try { audio.start(); } catch (IllegalStateException ignored) {}
+            videoBufferingPausedAudio = exoPlayer != null && exoPlayer.getPlaybackState() == Player.STATE_BUFFERING;
+            if (!videoBufferingPausedAudio)
+                try { audio.start(); } catch (IllegalStateException ignored) {}
         }
     }
 
@@ -24134,7 +27421,7 @@ public final class MainActivity extends Activity {
     private void onIntroFrameReady(ExoPlayer video) {
         if (!active || songStarted || introReadyStarted || video == null) return;
         introReadyStarted = true;
-        video.setPlayWhenReady(true);
+        video.setPlayWhenReady(castRoundSyncMs>=0);
         waitVideoReady(video, 0);
     }
 
@@ -24144,22 +27431,40 @@ public final class MainActivity extends Activity {
      * 此时起步音乐，音画天然同步——不让视频先跑一段，也不对音频做 seek（SMB 数据源 seek 会错乱触发 completion）。
      */
     private void waitVideoReady(final ExoPlayer video, final int tries) {
-        if (!active || songStarted || video == null) return;
+        if (!active || songStarted || video == null || video != exoPlayer) return;
         int st = video.getPlaybackState();
         long pos = video.getCurrentPosition();
-        // READY 即可起步；极端文件一直不 READY 时 2 秒兜底，避免卡死在准备页。
-        if (st == Player.STATE_READY || tries >= 100) {
+        // 等待真实 READY 信号，超时回到可操作的错误页。
+        if (st == Player.STATE_READY) {
             Log.i(TAG, "VIDEO READY start pos=" + pos + " state=" + st + " waits=" + tries);
+            if(castRoundSyncMs<0){
+                castVideoReleaseAt=SystemClock.uptimeMillis()-castRoundSyncMs;
+                ui.postAtTime(()->{
+                    if(video==exoPlayer&&active&&!playPaused)video.setPlayWhenReady(true);
+                    if(video==exoPlayer)castVideoReleaseAt=0;
+                },castVideoReleaseAt);
+            }
             beginIntroReadySequence(video);
             return;
         }
+        if (tries >= 3000) { error("视频缓冲超时", new IOException("视频在 60 秒内未准备就绪")); return; }
         videoStableRun = () -> waitVideoReady(video, tries + 1);
         ui.postDelayed(videoStableRun, 20);
     }
 
     /** 视频真正跑起来后：黑遮罩从中间向两边化开，前奏音与画面同步接入。 */
     private void beginIntroReadySequence(ExoPlayer video) {
-        if (!active || songStarted || video == null) return;
+        if (!active || songStarted || video == null || video != exoPlayer) return;
+        songLoadStage=100;
+        if(songLoadPercent!=null){
+            final TextView indicator=songLoadPercent;
+            indicator.setText(tr("正在载入")+" 100%");
+            indicator.animate().alpha(0f).setDuration(300).withEndAction(()->{
+                if(songLoadPercent==indicator)removeSongLoadProgress();
+            }).start();
+        }
+        fadeOutSongPreview();
+        fadeOutBgmForPlayback();
         // 游戏视频已加载好（首帧渲染），先让盖在它上面的黑遮罩淡出露出画面；
         // 黑遮罩完全淡出后，封面文字再停留 COVER_HOLD_AFTER_MASK_MS，最后 1 秒淡出——严格串行。
         final CenterOutFadeView layer = coverBlackLayer;
@@ -24232,13 +27537,26 @@ public final class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
+        if(!dispatchingRemoteKey&&phoneCalibrationBusy())return;
+        if(!dispatchingRemoteKey&&phoneCastPanel!=null&&!phoneHomeOpen&&phoneCastPanel.isAttachedToWindow()){
+            openPhoneHome(false);return;
+        }
+        if (castSettingsOpen && gameDialogNav(KeyEvent.KEYCODE_BACK)) return;
+        if(phoneMode()&&!dispatchingRemoteKey&&!inGameDialog&&castPresentation!=null&&!castSettingsOpen){
+            openPhoneHome(false);return;
+        }
+        if (castPresentation != null && !castSettingsOpen && !dispatchingRemoteKey && !inGameDialog) {
+            settingsMenu();
+            return;
+        }
+        if(previousSetting())return;
         // ★用户23:47定稿：PK结算页期间，返回键一律走完整清理回进歌前歌曲列表；
         //   旧版只靠 pkResultCountdownRun 判空，倒计时一清就漏到 inScoreScreen→afterScore→歌曲页。
         if (inPkResultScreen) { pkResultBackSongs(); return; }
         // ★12-06 04:25 定稿：光标在【左侧功能栏】上时，连按两次返回(2.5s内)退出 App。
         //   第一次返回把光标归位到左栏（见下方 navHome 分支），此后光标停在左栏，
         //   再双击返回即退出。焦点不在左栏时返回仍走原来的逐级返回逻辑。
-        android.view.View focused = getCurrentFocus();
+        android.view.View focused = playerFocus();
         boolean focusOnNav = false;
         if (navButtons != null && focused != null) {
             for (Button b : navButtons) if (b == focused) { focusOnNav = true; break; }
@@ -24247,7 +27565,7 @@ public final class MainActivity extends Activity {
             long now = System.currentTimeMillis();
             if (now - lastBackPressMs <= 2500L) { super.onBackPressed(); return; }
             lastBackPressMs = now;
-            Toast.makeText(this, "再按一次返回退出", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, tr("再按一次返回退出"), Toast.LENGTH_SHORT).show();
             return;
         }
         // ★用户定稿(12-06 01:4x)：返回焦点归位到「当前所属功能」的左栏按钮，不再一律切到歌曲页。
@@ -24255,7 +27573,9 @@ public final class MainActivity extends Activity {
         // settingsHome=设置页（无左栏）→ 返回直接显示首页。子页不打 tag，仍走下面的逐级返回。
         if (root != null && root.getTag() instanceof String) {
             String tag = (String) root.getTag();
-            if ("settingsHome".equals(tag)) { homeReturnNavIdx = 6; workoutHomeScreen(); return; }
+            if ("playerCardDetail".equals(tag)) { playerCardScreen(); return; }
+            if ("playerCardList".equals(tag)) { settingsMenu(); return; }
+            if ("settingsHome".equals(tag)) { leaveSettingsHome(); return; }
             if (tag.startsWith("navHome:")) {
                 try {
                     int idx = Integer.parseInt(tag.substring(8));
@@ -24281,7 +27601,7 @@ public final class MainActivity extends Activity {
         // 选角页 → 回歌曲列表（有人 OK 认领时不许返回，需先取消认领）
         if (inSelectScreen) {
             if (canExitSelectByBack()) exitSelectScreen();
-            else Toast.makeText(this, "已有玩家确认，请先取消其认领", Toast.LENGTH_SHORT).show();
+            else Toast.makeText(this, tr("已有玩家确认，请先取消其认领"), Toast.LENGTH_SHORT).show();
             return;
         }
         // 播放中 → 暂停；暂停中 → 回歌曲列表
@@ -24336,11 +27656,19 @@ public final class MainActivity extends Activity {
             showSongs(currentRefs, currentLabel); return;
         }
         // 主界面：第一次返回已由开头记录时间并归位光标，这里只给退出提示。
-        Toast.makeText(this, "再按一次返回退出", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, tr("再按一次返回退出"), Toast.LENGTH_SHORT).show();
     }
 
     private void stopPlayback() {
+        poseLog.stop();
+        hideCameraBoundary();
+        cameraEdgeSide = 0;
+        releaseSelectCoachArt();
+        cameraRound=false;cameraPoseReference=null;clearCameraPoseHistory();
+        clearCameraCalibrationView();
         stopHomeHeroBeat(); // 离开首页（或重建首页）：停掉领舞者节拍，避免其它页面空转
+        removeSongLoadProgress();
+        if (bgmDuckedByPreview || bgmPlayingOnPause) bgmPausedByPlayback = true;
         stopSongPreview(); // ★加载失败/离开：兜底停掉可能仍在播的预览并恢复 BGM（正常路径已在 startPlayback 停过，幂等）
         generation++;
         active = false;
@@ -24413,7 +27741,7 @@ public final class MainActivity extends Activity {
             // (dequeueInputBuffer)，在后台线程与渲染线程打架会抛 IllegalStateException
             // 并误报"视频播放失败"。
             closeQuietly(oldVideoSrc); closeQuietly(oldAudioSrc); closeQuietly(oldIntroSrc);
-            try { if (oldOutput != null) oldOutput.release(); } catch (Exception ignored) {}
+
             try { if (old != null) old.close(); } catch (Exception ignored) {}
         });
         // 【根因修复】ExoPlayer（视频 + Exo 回退音频）必须在创建它的主线程 release。
@@ -24426,18 +27754,32 @@ public final class MainActivity extends Activity {
             try { if (oldIntro != null) oldIntro.release(); } catch (Exception ignored) {}
             try { if (oldAudio != null) oldAudio.release(); } catch (Exception ignored) {}
             try { if (oldVideo != null) oldVideo.release(); } catch (Exception ignored) {}
+            try { if (oldOutput != null) oldOutput.release(); } catch (Exception ignored) {}
             deleteTemp(oldAudioTmp); deleteTemp(oldIntroTmp);
         });
         images.clear();
         pendingImages.clear();
-        pictoRawH = 0;
+        prefetchedPictos = Collections.emptyMap();
+        videoBufferingPausedAudio = false;
+        castRound=false;roundVideoLag=-1;castHudOffsetMs=castRoundSyncMs=0;castVideoReleaseAt=0;castRoundAudioDelayMs = 0;
         pictoAspect = 0;
     }
 
+    private void playbackError(int token, String prefix, Throwable failure) {
+        Log.e(TAG, prefix, failure);
+        Exception detail = failure instanceof Exception ? (Exception) failure
+                : new IOException("播放所需内存不足", failure);
+        reportError(token, prefix, detail);
+    }
+
     private void error(String prefix, Exception e) {
+        reportError(generation, prefix, e);
+    }
+
+    private void reportError(int token, String prefix, Exception e) {
         final String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
         ui.post(() -> {
-            if (isFinishing()) return;
+            if (isFinishing() || token != generation) return;
             stopPlayback();
             screen(prefix);
             status.setText(msg);
@@ -24454,6 +27796,10 @@ public final class MainActivity extends Activity {
 
     @Override protected void onPause() {
         super.onPause();
+        if(phoneHomeOpen&&castPresentation!=null)return;
+        if(castCalibration!=null)castNeedsCalibration=true;
+        stopCastCalibration();
+        if(localCamera!=null)endCameraSession(false);
         stopPkListWatch(); // ★跨设备PK轮询：退后台停止
         if (previewPlayer != null) { try { if (previewPlayer.isPlaying()) previewPlayer.pause(); } catch (Exception ignored) {} }
         if (bgmPlayer != null) { try { if (bgmPlayer.isPlaying()) bgmPlayer.pause(); } catch (Exception ignored) {} }
@@ -24474,6 +27820,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        refreshCastDisplay();
         // 收帧服务兜底：任意画面回前台都确保它在跑，手机随时可连。
         ensureMotionServer();
         // ★跨设备PK轮询：回前台恢复，TV/其他端发起PK后本机即时可见。
@@ -24594,6 +27941,18 @@ public final class MainActivity extends Activity {
     private AmbientBgView ambientBg;        // 轻量动态背景（替代被禁用的主题视频）
 
     @Override protected void onDestroy() {
+        getSharedPreferences("camera_avatar",MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(hudStyleChanged);
+        if (castDisplays != null) castDisplays.unregisterDisplayListener(castDisplayListener);
+        if (castAudioManager != null) castAudioManager.unregisterAudioDeviceCallback(castAudioDevices);
+        if (castRouter != null) castRouter.removeCallback(castRouteListener);
+        stopCastCalibration();
+        if (castPresentation != null) {
+            castPresentation.setOnDismissListener(null);
+            castPresentation.dismiss();
+            castPresentation = null;
+        }
+        stopLocalCamera();
+        activeLibraryScan = null;
         ui.removeCallbacks(relayPolicy);
         if (webRelayClient != null) { webRelayClient.stop(); webRelayClient = null; }
         stopSongPreview(); // ★12-11：销毁时释放预览播放器与临时文件
@@ -24610,7 +27969,10 @@ public final class MainActivity extends Activity {
         pictoWork.shutdown();
         artWork.shutdown();
         media.shutdown();
+        themeWork.shutdownNow();
+        ui.removeCallbacksAndMessages(null);
         super.onDestroy();
+        if(isChangingConfigurations()||!isFinishing()||changingSkin)return;
         // ★12-11：finish() 只结束 Activity，进程仍留后台缓存 → 静态变量/单例状态残留，
         //   重进又回到异常界面（用户反馈需手动进管理程序强关后台）。清理全部完成后主动结束进程，
         //   保证下次启动一定全新。设置「退出游戏」/双击返回/系统返回都会走这里。

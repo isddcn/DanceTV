@@ -322,7 +322,7 @@ public final class RoomClient {
         final String tk = token;
         net.execute(() -> {
             // ★23:38 房间1秒1次分数上报：后端错误一律静默，不弹Toast打扰对局玩家
-            //  （房间可扣分，分数升降正常；旧的"不能低于已上报分"提示无意义）。
+            //  失误记零，房间上报与本机共用同一成绩。
             try { ScoreApi.roomScore(tk, score, extra); }
             catch (Exception ignored) {}
         });

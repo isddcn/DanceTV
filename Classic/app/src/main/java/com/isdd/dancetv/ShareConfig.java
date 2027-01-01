@@ -21,12 +21,18 @@ final class ShareConfig {
         return (SecretKey)ks.getKey(ALIAS,null);
     }
     static void save(Context ctx,String url,String username,String password) throws Exception {
+        saveNamed(ctx,"share",url,username,password);
+    }
+    static void saveNamed(Context ctx,String pref,String url,String username,String password)throws Exception {
         JSONObject obj=new JSONObject();obj.put("url",url);obj.put("username",username);obj.put("password",password);
         Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.ENCRYPT_MODE,key());byte[] encrypted=cipher.doFinal(obj.toString().getBytes(StandardCharsets.UTF_8));
-        ctx.getSharedPreferences("share",0).edit().putString("iv",Base64.encodeToString(cipher.getIV(),Base64.NO_WRAP)).putString("data",Base64.encodeToString(encrypted,Base64.NO_WRAP)).apply();
+        ctx.getSharedPreferences(pref,0).edit().putString("iv",Base64.encodeToString(cipher.getIV(),Base64.NO_WRAP)).putString("data",Base64.encodeToString(encrypted,Base64.NO_WRAP)).apply();
     }
     static String[] load(Context ctx) throws Exception {
-        SharedPreferences p=ctx.getSharedPreferences("share",0);String iv=p.getString("iv",null),data=p.getString("data",null);if(iv==null||data==null)return null;
+        return loadNamed(ctx,"share");
+    }
+    static String[] loadNamed(Context ctx,String pref)throws Exception {
+        SharedPreferences p=ctx.getSharedPreferences(pref,0);String iv=p.getString("iv",null),data=p.getString("data",null);if(iv==null||data==null)return null;
         Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.DECRYPT_MODE,key(),new GCMParameterSpec(128,Base64.decode(iv,Base64.NO_WRAP)));
         JSONObject obj=new JSONObject(new String(cipher.doFinal(Base64.decode(data,Base64.NO_WRAP)),StandardCharsets.UTF_8));return new String[]{obj.getString("url"),obj.getString("username"),obj.getString("password")};
     }

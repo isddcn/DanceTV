@@ -60,7 +60,16 @@ final class SmbDiscovery {
         int shares = 0;
         for (String host : hosts) {
             try {
-                SmbFile[] list = new SmbFile("smb://" + host + "/", context).listFiles();
+                SmbFile[] list;
+                String server = "smb://" + host + "/";
+                try {
+                    list = new SmbFile(server, context).listFiles();
+                } catch (jcifs.smb.SmbAuthException denied) {
+                    throw denied;
+                } catch (java.io.IOException transientError) {
+                    // 重建目录对象，重试一次临时读取错误。认证失败不重试。
+                    list = new SmbFile(server, context).listFiles();
+                }
                 if (list == null || list.length == 0) {
                     listener.found(new Share("smb://" + host + "/", host, host, true));
                     shares++;
@@ -82,6 +91,7 @@ final class SmbDiscovery {
                     shares++;
                 }
             } catch (Exception e) {
+                android.util.Log.w("DTV-SMB","Share list unavailable: "+e.getClass().getSimpleName());
                 listener.found(new Share("smb://" + host + "/", host, host, true));
                 shares++;
             }
@@ -96,7 +106,7 @@ final class SmbDiscovery {
         return r;
     }
 
-    private static CIFSContext context(String user, String password) {
+    static CIFSContext context(String user, String password) {
         CIFSContext base = SingletonContext.getInstance();
         if (user == null || user.trim().isEmpty()) return base;
         String domain = null, name = user.trim();

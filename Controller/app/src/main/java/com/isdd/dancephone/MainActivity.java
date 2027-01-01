@@ -1,5 +1,7 @@
 package com.isdd.dancephone;
 
+import com.isdd.dtv.controller.ControllerModeTile;
+
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
@@ -72,8 +74,10 @@ public class MainActivity extends Activity {
     private static final int C_FUNC3 = 0xFF42A5F5;   // 蓝
     private static final int C_BACK = 0xFFEF5350;    // 红
 
-    private enum Mode { NONE, PHONE, PAD }
+    private enum Mode { NONE, PHONE, PAD, CAMERA }
     private Mode mode = Mode.NONE;
+    public static final String EXTRA_EMBEDDED_MODE = "dtv_embedded_controller_mode";
+    private String embeddedMode;
     private enum Page { HOME, A, B, C }
     private Page page = Page.HOME;
 
@@ -117,6 +121,26 @@ public class MainActivity extends Activity {
     private ImageView saverLogo;         // 电视不在跳舞时显示 APP logo
     private TextView saverTitle, saverArtist, saverVersion;
     private TextView saverHr;                    // 屏保实时心率（连接心率广播后显示）
+    private TextView saverBattery;
+    private final android.content.BroadcastReceiver batteryEvents=new android.content.BroadcastReceiver(){
+        @Override public void onReceive(Context context, Intent intent){
+            int level=intent.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL,-1);
+            int scale=intent.getIntExtra(android.os.BatteryManager.EXTRA_SCALE,0);
+            if(scale<=0||level<0||level>scale){saverBattery.setVisibility(View.GONE);return;}
+            int percent=Math.round(level*100f/scale);
+            saverBattery.setText(percent+"%");
+            saverBattery.setTextColor(percent<=15?0xffff819a:0xffbad9ef);
+            saverBattery.setVisibility(View.VISIBLE);
+        }
+    };
+    @Override protected void onStart(){
+        super.onStart();
+        registerReceiver(batteryEvents,new android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+    }
+    @Override protected void onStop(){
+        unregisterReceiver(batteryEvents);
+        super.onStop();
+    }
     private boolean saverShown = false;
     private long lastInteractionAt = 0;
     private int saverStep = 0;
@@ -136,7 +160,7 @@ public class MainActivity extends Activity {
             long last = Math.max(lastInteractionAt, BridgeService.lastRelayKeyAt());
             // 强制常亮模式下屏幕永远亮着，screenOn() 恒为 true；空闲 30 秒仍回歌曲页，
             // 但触摸/手柄操作会重置计时，保证用户能操作手柄列表、按键映射等界面。
-            if (mode != Mode.NONE && !saverShown && screenOn()
+            if (mode != Mode.NONE && mode != Mode.CAMERA && !saverShown && screenOn()
                     && System.currentTimeMillis() - last >= IDLE_TO_SAVER_MS) {
                 showSaver();
             }
@@ -175,8 +199,7 @@ public class MainActivity extends Activity {
     // ---------- 手机体感页：游戏加载歌曲后自动锁屏（滑动解锁，防误碰按键） ----------
     private FrameLayout gameLockLayer;      // 覆盖在操作界面之上的游戏锁屏层
     private boolean gameLockShown = false;
-    private ImageView lockCover;
-    private TextView lockTitle, lockArtist, lockHint;
+    private TextView lockHint;
     private View lockThumb;                 // 滑动解锁圆钮
     private int lockThumbMax = 0;           // 圆钮可滑动的最大像素
     private float lockDownX = 0;
@@ -184,6 +207,10 @@ public class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        String requested = getIntent().getStringExtra(EXTRA_EMBEDDED_MODE);
+        if (BridgeService.embeddedHost(this) && ("PHONE".equals(requested) || "CAMERA".equals(requested)
+                || "PAD".equals(requested) || "PROFILES".equals(requested) || "HEART".equals(requested)))
+            embeddedMode = requested;
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(C_BG);
@@ -215,6 +242,20 @@ public class MainActivity extends Activity {
                 ui.post(() -> showCardsSyncDialog(tvJson, summary)));
         applyNowPlaying(BridgeService.getNowPlaying()); // 无歌曲时显示 logo
         applyGameLock(BridgeService.getNowPlaying());
+        if (embeddedMode != null) {
+            BridgeService.setRemoteTarget(getIntent().getBooleanExtra("external_controller",false));
+            if(BridgeService.homeIp(this).isEmpty()){finish();return;}
+
+            if ("PROFILES".equals(embeddedMode)) {
+                cardReturnPage=Page.HOME;
+                cardScreen();
+            } else if ("HEART".equals(embeddedMode)) {
+                openHeartRate(Page.HOME);
+            } else if ("CAMERA".equals(embeddedMode) && b!=null) {
+                mode=Mode.CAMERA; // Android restores the child camera activity.
+            } else connectMode(BridgeService.homeIp(this),embeddedMode);
+            return;
+        }
         // 进主界面自动恢复上次模式：上次用蓝牙手柄(B)就直接启动桥接并进模式B状态页，
         // 上次用手机体感(A)同理。上次是 NONE 或点了“停止”才停在首页让用户选。
         String last = getSharedPreferences(PREF, MODE_PRIVATE).getString(KEY_MODE, "NONE");
@@ -346,6 +387,41 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams vp = new LinearLayout.LayoutParams(cw, -2);
         vp.topMargin = dp(40);
         saverContent.addView(saverVersion, vp);
+        saverBattery=new TextView(this){
+            final android.graphics.Paint edge=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            @Override protected void onDraw(android.graphics.Canvas c){
+                edge.setColor(getCurrentTextColor());
+                edge.setStyle(android.graphics.Paint.Style.STROKE);
+                edge.setStrokeWidth(dp(2));
+                float end=getWidth()-dp(7),mid=getHeight()/2f;
+                c.drawRoundRect(dp(2),dp(2),end,getHeight()-dp(2),dp(9),dp(9),edge);
+                edge.setStyle(android.graphics.Paint.Style.FILL);
+                c.drawRoundRect(end,mid-dp(7),getWidth(),mid+dp(7),dp(2),dp(2),edge);
+                super.onDraw(c);
+            }
+        };
+        saverBattery.setPadding(dp(13),dp(4),dp(18),dp(4));
+        saverBattery.setTextSize(isSquareScreen()?20:32);
+        saverBattery.setTypeface(null,android.graphics.Typeface.BOLD);
+        saverBattery.setGravity(Gravity.CENTER);saverBattery.setVisibility(View.GONE);
+        LinearLayout.LayoutParams batteryLp=new LinearLayout.LayoutParams(-2,-2);
+        batteryLp.topMargin=dp(14);saverContent.addView(saverBattery,batteryLp);
+        saverTitle.setMaxLines(2);saverArtist.setMaxLines(1);saverVersion.setMaxLines(1);
+        for(TextView line:new TextView[]{saverTitle,saverArtist,saverVersion})
+            line.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        saverContent.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
+            int height=0;
+            for(int i=0;i<saverContent.getChildCount();i++){
+                View child=saverContent.getChildAt(i);
+                if(child.getVisibility()==View.GONE)continue;
+                LinearLayout.LayoutParams lp=(LinearLayout.LayoutParams)child.getLayoutParams();
+                height+=child.getMeasuredHeight()+lp.topMargin+lp.bottomMargin;
+            }
+            int free=b-t-v.getPaddingBottom()-dp(12);
+            float fit=height>0&&free>0?Math.min(1f,free/(float)height):1f;
+            v.setPivotY((b-t-v.getPaddingBottom())*.5f);
+            v.setScaleX(fit);v.setScaleY(fit);
+        });
 
         // 触摸任意处唤醒
         saverLayer.setOnTouchListener((v, e) -> {
@@ -357,30 +433,14 @@ public class MainActivity extends Activity {
     /** 手机体感页游戏锁屏：近黑底 + 2:1 封面 + 歌名歌手 + 底部「滑动解锁」滑条。 */
     private void buildGameLockLayer() {
         gameLockLayer = new FrameLayout(this);
-        gameLockLayer.setBackgroundColor(0xF207070A);
+        gameLockLayer.setBackgroundColor(android.graphics.Color.TRANSPARENT);
         gameLockLayer.setVisibility(View.GONE);
 
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setGravity(Gravity.CENTER);
-        FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER);
-        gameLockLayer.addView(content, clp);
-
-        int cw = Math.round(getResources().getDisplayMetrics().widthPixels * 0.64f);
-        int ch = cw / 2;
-        lockCover = new ImageView(this);
-        lockCover.setScaleType(ImageView.ScaleType.FIT_XY);
-        content.addView(lockCover, new LinearLayout.LayoutParams(cw, ch));
-        lockTitle = new TextView(this);
-        lockTitle.setTextSize(20); lockTitle.setTextColor(0xFFEDEDF0);
-        lockTitle.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(cw, -2);
-        tp.topMargin = dp(18);
-        content.addView(lockTitle, tp);
-        lockArtist = new TextView(this);
-        lockArtist.setTextSize(14); lockArtist.setTextColor(0xFF9A9AA3);
-        lockArtist.setGravity(Gravity.CENTER);
-        content.addView(lockArtist, new LinearLayout.LayoutParams(cw, -2));
+        content.setGravity(Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
+        content.setPadding(0,0,0,dp(28));
+        gameLockLayer.addView(content,new FrameLayout.LayoutParams(-1,-1));
 
         // 底部滑动解锁轨道：灰色圆角轨道 + 白色圆钮，从左侧滑到右侧解锁。
         final int trackW = Math.round(getResources().getDisplayMetrics().widthPixels * 0.62f);
@@ -440,28 +500,18 @@ public class MainActivity extends Activity {
     private void applyGameLock(BridgeService.NowPlaying np) {
         boolean hasSong = np != null && np.title != null && !np.title.isEmpty();
         if (mode != Mode.PHONE) { hideGameLock(); return; }
-        if (!hasSong) { hideGameLock(); return; }
-        String key = np.title + "|" + (np.artist == null ? "" : np.artist);
-        // 切歌（新歌）自动重新上锁；同一首歌已解锁则不重复上锁，避免玩家操作中途被反复锁住
-        if (!gameLockShown || !key.equals(lastLockSong)) {
-            lastLockSong = key;
-            lockTitle.setText(np.title);
-            lockArtist.setText(np.artist == null ? "" : np.artist);
-            Bitmap bmp = null;
-            if (np.coverB64 != null && !np.coverB64.isEmpty()) {
-                try {
-                    byte[] bytes = Base64.decode(np.coverB64, Base64.NO_WRAP);
-                    bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
-                } catch (Exception ignored) {}
-            }
-            lockCover.setImageBitmap(bmp);
-            showGameLock();
-        }
+        if (!hasSong) { lastLockSong=null; hideGameLock(); return; }
+        String key=np.title+"|"+np.artist+"|"+np.version;
+        if(key.equals(lastLockSong))return;
+        lastLockSong=key;
+        showGameLock();
     }
 
     private void showGameLock() {
         if (gameLockShown) return;
         gameLockShown = true;
+        saverContent.setPadding(0,0,0,dp(94));
+        showSaver();
         lockThumb.setTranslationX(0);
         lockHint.setAlpha(1f);
         gameLockLayer.setVisibility(View.VISIBLE);
@@ -470,6 +520,7 @@ public class MainActivity extends Activity {
     private void hideGameLock() {
         if (!gameLockShown) return;
         gameLockShown = false;
+        saverContent.setPadding(0,0,0,0);
         gameLockLayer.setVisibility(View.GONE);
         noteInteraction(); // 解锁视为一次操作，重置屏保空闲计时
     }
@@ -482,7 +533,7 @@ public class MainActivity extends Activity {
         saverTitle.setVisibility(hasSong ? View.VISIBLE : View.GONE);
         saverArtist.setVisibility(hasSong ? View.VISIBLE : View.GONE);
         saverVersion.setVisibility(hasSong ? View.VISIBLE : View.GONE);
-        if (!hasSong) return;
+        if (!hasSong) {saverCover.setImageDrawable(null);return;}
         saverTitle.setText(np.title);
         saverArtist.setText(np.artist == null ? "" : np.artist);
         saverVersion.setText(np.version == null ? "" : np.version);
@@ -494,12 +545,13 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {}
         }
         saverCover.setImageBitmap(bmp);
+        saverCover.setVisibility(bmp==null?View.GONE:View.VISIBLE);
+        saverLogo.setVisibility(bmp==null?View.VISIBLE:View.GONE);
     }
 
     private void showSaver() {
         if (saverShown) return;
         saverShown = true;
-        applyNowPlaying(BridgeService.getNowPlaying());
         saverLayer.setVisibility(View.VISIBLE);
         saverStep = 0;
         ui.removeCallbacks(saverDriftTick); ui.post(saverDriftTick);
@@ -566,7 +618,7 @@ public class MainActivity extends Activity {
     /** 有操作：唤醒屏保并重置空闲计时。 */
     private void noteInteraction() {
         lastInteractionAt = System.currentTimeMillis();
-        if (saverShown) wakeFromSaver();
+        if (saverShown && !gameLockShown) wakeFromSaver();
     }
 
     // ---------- 通用 UI（统一美化）----------
@@ -751,6 +803,7 @@ public class MainActivity extends Activity {
 
     /** 顶部三页导航：A手机体感 / B蓝牙中转 / C玩家档案。当前页玫红高亮。 */
     private void navBar(Page active) {
+        if(embeddedMode!=null)return;
         LinearLayout nav = new LinearLayout(this);
         nav.setOrientation(LinearLayout.HORIZONTAL);
         nav.setBackgroundColor(C_PANEL);
@@ -805,13 +858,15 @@ public class MainActivity extends Activity {
 
     // ---------- 首页 ----------
     private void home() {
+        if(embeddedMode!=null){finish();return;}
         stopBridge();
         mode = Mode.NONE;
         page = Page.HOME;
         // 回首页=用户主动停止：清除自动连接标记，下次启动停在首页让用户选。
         getSharedPreferences(PREF, MODE_PRIVATE).edit().putString(KEY_MODE, "NONE").apply();
         clear();
-        title("舞动TV控制器");
+        title(embeddedMode == null ? "舞动TV控制器" : embeddedMode.equals("PHONE")
+                ? "手机体感" : embeddedMode.equals("CAMERA") ? "摄像头体感" : "体感手柄接入");
         subtitle("选择模式后开始 · 需与电视同一局域网");
 
         LinearLayout box = card();
@@ -827,26 +882,20 @@ public class MainActivity extends Activity {
         ip.setBackgroundTintList(android.content.res.ColorStateList.valueOf(0xFF3A3A52));
         box.addView(ip);
 
-        buttonIn(box, "使用手机作为体感控制器", v -> {
-            String s = ip.getText().toString().trim();
-            if (s.isEmpty()) { toast("请填电视 IP"); return; }
-            saveIp(s); saveMode("PHONE"); mode = Mode.PHONE; startBridge(s, "PHONE"); remoteScreen();
-        }, true);
-        buttonIn(box, "手机连接蓝牙体感手柄控制", v -> {
-            String s = ip.getText().toString().trim();
-            // 电视 IP 可留空：不连电视也能进 B 模式，本地测试手柄体感与按键。
-            // 留空时用缓存 IP 或占位地址，MotionSender 连不上会安静重连，不影响本地采集。
-            if (s.isEmpty()) s = getSharedPreferences(PREF, MODE_PRIVATE).getString(KEY_IP, "127.0.0.1");
-            if (s.isEmpty()) s = "127.0.0.1";
-            saveIp(s); saveMode("PAD"); mode = Mode.PAD; startBridge(s, "PAD"); padStatusScreen();
-        }, false);
-        // 玩家档案同样通过按钮进入（与 A/B 模式入口一致）；未连接电视时页内只显示"请连接游戏"。
-        buttonIn(box, "玩家档案", v -> goPage(Page.C), false);
-        // 心率广播：首页级入口，手机体感/蓝牙手柄两种模式通用。
-        // 采集在 HeartRateManager 单例里独立跑，连接后切到任一模式都会继续采并透传电视。
-        homeHrBtn = buttonIn(box, "心率广播：" + BridgeService.hrStatusText(),
-                v -> openHeartRate(Page.HOME), false);
 
+        LinearLayout grid=new LinearLayout(this);grid.setOrientation(LinearLayout.VERTICAL);
+        box.addView(grid,new LinearLayout.LayoutParams(-1,-2));
+        LinearLayout row1=tileRow(grid),row2=tileRow(grid),row3=tileRow(grid);
+        addModeTile(row1,"手机体感",0xff315baa,0,v->connectHomeMode(ip,"PHONE"));
+        addModeTile(row1,"摄像头体感",0xff7944bc,1,v->connectHomeMode(ip,"CAMERA"));
+        boolean supportsMotionController=Build.VERSION.SDK_INT>=31;
+        if(supportsMotionController){
+            addModeTile(row2,"体感手柄接入",0xff168570,2,v->connectHomeMode(ip,"PAD"));
+        }
+        addModeTile(row2,"玩家档案",0xffb26b27,3,v->goPage(Page.C));
+        homeHrBtn=addModeTile(supportsMotionController?row3:row2,"心率广播",0xffb12c63,4,v->openHeartRate(Page.HOME));
+        homeHrBtn.caption(BridgeService.hrStatusText());
+        addModeTile(row3,"退出应用",0xff50566e,5,v->{stopBridge();finish();android.os.Process.killProcess(android.os.Process.myPid());});
         // 强制常亮歌曲屏保开关（默认开启）：开启后屏幕不锁屏、直接显示当前歌曲页，带防烧屏微移。
         CheckBox forceSaverCb = new CheckBox(this);
         forceSaverCb.setText("常亮显示当前歌曲（防烧屏）");
@@ -889,14 +938,48 @@ public class MainActivity extends Activity {
         noLockTip.setGravity(android.view.Gravity.CENTER);
         noLockTip.setPadding(0, 0, 0, dp(4)); root.addView(noLockTip);
 
-        // 退出按键（主页常驻）：停止桥接并彻底结束进程，避免服务/唤醒锁残留。
-        button("退出应用", v -> {
-            stopBridge();
-            finish();
-            android.os.Process.killProcess(android.os.Process.myPid());
-        }, false);
     }
 
+    private void connectHomeMode(EditText ip, String requested) {
+        String address = ip.getText().toString().trim();
+        boolean pad = "PAD".equals(requested);
+        if (pad && Build.VERSION.SDK_INT < 31) return;
+        if (address.isEmpty() && pad) {
+            address = getSharedPreferences(PREF,MODE_PRIVATE).getString(KEY_IP,"127.0.0.1");
+            if (address.isEmpty()) address = "127.0.0.1";
+        }
+        if (address.isEmpty()) {
+            toast("请填电视 IP");
+            return;
+        }
+        connectMode(address,requested);
+    }
+
+    private void connectMode(String address,String requested) {
+        boolean pad="PAD".equals(requested);
+        if(pad && Build.VERSION.SDK_INT<31){finish();return;}
+        saveIp(address);
+        if ("CAMERA".equals(requested)) {
+            openCameraMode(address);
+        } else {
+            saveMode(requested);
+            mode = pad ? Mode.PAD : Mode.PHONE;
+            startBridge(address, requested);
+            if (pad) padStatusScreen();
+            else remoteScreen();
+        }
+    }
+
+    private LinearLayout tileRow(LinearLayout parent){
+        LinearLayout row=new LinearLayout(this);row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.topMargin=dp(8);parent.addView(row,lp);return row;
+    }
+    private ControllerModeTile addModeTile(LinearLayout row,String title,int color,int icon,View.OnClickListener click){
+        ControllerModeTile tile=new ControllerModeTile(this,title,color,icon);
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(106),1f);
+        if(row.getChildCount()==0)lp.rightMargin=dp(4);else lp.leftMargin=dp(4);
+        row.addView(tile,lp);tile.setOnClickListener(click);return tile;
+    }
     /** 卡片内的说明文字。 */
     private TextView labelIn(LinearLayout parent, String s) {
         TextView t = new TextView(this);
@@ -906,6 +989,7 @@ public class MainActivity extends Activity {
     }
 
     private void saveIp(String s) {
+        if(embeddedMode!=null)return;
         getSharedPreferences(PREF, MODE_PRIVATE).edit().putString(KEY_IP, s).apply();
     }
 
@@ -916,7 +1000,7 @@ public class MainActivity extends Activity {
     private float origBrightness = -1;
 
     private void startBridge(String ip, String m) {
-        dimScreenForBurnIn();
+        if(!"CAMERA".equals(m))dimScreenForBurnIn();
         // 恢复熄屏能力：不再强制常亮。
         // FLAG_SHOW_WHEN_LOCKED + FLAG_DISMISS_KEYGUARD：手柄返回键(BACK)是系统唤醒键，
         // 会点亮屏幕并弹锁屏；这两个标志让Activity窗口盖在锁屏之上、无密码锁屏直接解除，
@@ -932,16 +1016,17 @@ public class MainActivity extends Activity {
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         }
         lastInteractionAt = System.currentTimeMillis();
-        ui.removeCallbacks(idleTick); ui.post(idleTick);
+        ui.removeCallbacks(idleTick); if(mode!=Mode.CAMERA)ui.post(idleTick);
         Intent it = new Intent(this, BridgeService.class);
         it.putExtra("action", BridgeService.ACTION_START);
-        it.putExtra(BridgeService.EXTRA_IP, ip);
+        it.putExtra(BridgeService.EXTRA_IP, embeddedMode==null?ip:BridgeService.homeIp(this));
         it.putExtra(BridgeService.EXTRA_MODE, m);
-        it.putExtra(BridgeService.EXTRA_FORCE_SAVER, forceSaver());
+        it.putExtra(BridgeService.EXTRA_FORCE_SAVER, mode!=Mode.CAMERA&&forceSaver());
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(it); else startService(it);
     }
 
     private void stopBridge() {
+        hideGameLock();lastLockSong=null;
         restoreBrightness();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
                 | WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
@@ -1021,13 +1106,13 @@ public class MainActivity extends Activity {
             if (square) {
                 connOnlyStatus();
             } else {
-                subtitle("晃动手机即体感，用下方遥控键操作电视选角");
+                subtitle(embeddedMode==null?"晃动手机即体感，用下方遥控键操作电视选角":"用下方按键选角，握住本机跟随动作游玩");
                 statusBlock();
             }
             section("玩家档案");
             LinearLayout bindBox = card();
             String boundId = BridgeService.phoneBindCard(this);
-            String boundName = "未绑定（电视按顺序分配）";
+            String boundName = embeddedMode==null?"未绑定（电视按顺序分配）":"未绑定（按接入顺序分配）";
             if (!boundId.isEmpty()) {
                 JSONArray cards = PhonePrefs.loadCardsJson(this);
                 for (int i = 0; i < cards.length(); i++) {
@@ -1166,13 +1251,13 @@ public class MainActivity extends Activity {
 
     /** 心率广播页：手机 BLE 扫描连接心率广播设备，实时显示 bpm，采集后经 8898 桥透传电视。 */
     private TextView hrStatusText;
-    private Button homeHrBtn;                    // 首页心率按钮，回首页时刷新状态
+    private ControllerModeTile homeHrBtn;                    // 首页心率按钮，回首页时刷新状态
     private Page hrReturnPage = Page.HOME;       // 心率页从哪进的返回哪
     private final Runnable hrTick = new Runnable() {
         @Override public void run() {
             String st = BridgeService.hrStatusText();
             if (hrStatusText != null && hrStatusText.getParent() != null) hrStatusText.setText(st);
-            if (homeHrBtn != null && homeHrBtn.getParent() != null) homeHrBtn.setText("心率广播：" + st);
+            if (homeHrBtn != null && homeHrBtn.getParent() != null) homeHrBtn.caption(st);
             ui.postDelayed(this, 600);
         }
     };
@@ -1298,6 +1383,11 @@ public class MainActivity extends Activity {
         gd.setColor(mixWithBg(color, 0.18f)); gd.setCornerRadius(dp(12));
         gd.setStroke(dp(2), color);
         b.setBackground(gd);
+        b.setPadding(0,0,0,0);
+        b.setGravity(Gravity.CENTER);
+        b.setSingleLine(true);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
         b.setLayoutParams(new LinearLayout.LayoutParams(-1, -1));
         LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) b.getLayoutParams();
         // ★12-11 按键增加一点点间距（原来贴合）
@@ -1461,7 +1551,13 @@ public class MainActivity extends Activity {
         compatLp.topMargin = dp(14);   // 与上方实时状态拉开一点距离
         root.addView(compatTip, compatLp);
 
-        // 下一行：刷新手柄列表
+        button("打开系统蓝牙设置", v -> {
+            try {
+                startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS));
+            } catch (android.content.ActivityNotFoundException unavailable) {
+                toast("请在系统设置中打开蓝牙并连接手柄");
+            }
+        });
         button("刷新手柄列表", v -> {
             noteInteraction();
             renderPads();
@@ -1596,7 +1692,7 @@ public class MainActivity extends Activity {
         List<SensorHub.Pad> list = currentPads();
         if (list.isEmpty()) {
             TextView t = new TextView(this);
-            t.setText("未检测到已连接手柄。请先用系统蓝牙配对支持 HID 的手柄，再点「刷新手柄列表」。");
+            t.setText("未检测到已连接手柄。请在系统蓝牙中配对并连接手柄，返回后自动刷新。");
             t.setTextSize(13); t.setTextColor(C_MUTED);
             padListBox.addView(t);
             return;
@@ -1741,13 +1837,19 @@ public class MainActivity extends Activity {
 
     /** 改手柄备注昵称。 */
     private void editPadRemark(final String key) {
-        android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this);
+        android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(
+                this, android.R.style.Theme_Material_Light_Dialog_Alert);
         b.setTitle("手柄备注昵称");
-        final EditText et = new EditText(this);
+        final EditText et = new EditText(b.getContext());
         et.setText(PhonePrefs.padRemark(this, key));
         et.setHint("如 客厅手柄 / P1");
-        // ★12-09：系统弹窗为浅色白底，文字跟随系统默认色（深色）；不能用 C_TEXT(白色)否则白底白字看不清
-        b.setView(et);
+        et.setSingleLine(true);
+        et.setTextColor(0xff181629);
+        et.setHintTextColor(0xff545166);
+        android.widget.FrameLayout field = new android.widget.FrameLayout(b.getContext());
+        field.setPadding(dp(24), dp(8), dp(24), 0);
+        field.addView(et, new android.widget.FrameLayout.LayoutParams(-1, -2));
+        b.setView(field);
         b.setNegativeButton("取消", null);
         b.setPositiveButton("保存", (d, w) -> {
             PhonePrefs.setPadRemark(this, key, et.getText().toString().trim());
@@ -1906,15 +2008,15 @@ public class MainActivity extends Activity {
         clear();
         navBar(Page.C);
         // 用户定稿(12-02 22:43)：进玩家档案页【强制校验】桥接连的是不是首页填的 IP。
-        // 关键：不能只看 isConnected()——服务被系统重启后可能连着旧电视(192.168.31.155)，
+        // 关键：不能只看 isConnected()——服务被系统重启后可能连着旧电视(192.0.2.1)，
         // 那时"已连接"为真但连错设备，点同步只会拉到旧电视那一张 isdd。
         // 只要当前连接目标 != 首页 IP，就无条件用首页 IP 重连（哪怕当前显示已连接）。
-        String homeIp = getSharedPreferences(PREF, MODE_PRIVATE).getString(KEY_IP, "");
+        String homeIp = BridgeService.homeIp(this);
         if (homeIp == null) homeIp = "";
         homeIp = homeIp.trim();
         String connectedIp = BridgeService.connectedIp();
         if (!homeIp.isEmpty() && !homeIp.equals(connectedIp)) {
-            String mode = getSharedPreferences(PREF, MODE_PRIVATE).getString(KEY_MODE, "PHONE");
+            String mode = embeddedMode==null ? getSharedPreferences(PREF, MODE_PRIVATE).getString(KEY_MODE, "PHONE") : "LOCAL_DATA";
             if (mode == null || mode.isEmpty()) mode = "PHONE";
             startBridge(homeIp, mode);
         }
@@ -1930,7 +2032,7 @@ public class MainActivity extends Activity {
         BridgeService.setBridgeConnCb(() -> {
             if (page == Page.C) ui.post(this::cardScreen);
         });
-        JSONArray arr = PhonePrefs.ensureDefaultCards(this);
+        JSONArray arr = embeddedMode==null ? PhonePrefs.ensureDefaultCards(this) : PhonePrefs.loadCardsJson(this);
         section("玩家档案 · 共 " + arr.length() + " 张（左右拖动 · 点击查看更改）");
         // 用户定稿(12-02 21:26)：人物卡横向排一行、可左右拖动，点头像进详情查看/更改。
         // 触摸端用 HorizontalScrollView 无焦点问题；每行固定宽头像格，卡片多了横向滚动。
@@ -1951,7 +2053,7 @@ public class MainActivity extends Activity {
         // 用户定稿(12-02 22:43)：「从电视下载玩家档案」按钮【始终显示】。
         // 之前未连接时按钮被隐藏，用户根本找不到下载入口；现在无论连没连都在，
         // 点击时若未连到首页 IP 先用首页 IP 连上，连上后 onConnected 自动拉取电视全量卡库。
-        button("同步玩家数据", v -> {
+        if(embeddedMode==null)button("同步玩家数据", v -> {
             String hip = getSharedPreferences(PREF, MODE_PRIVATE).getString(KEY_IP, "");
             if (hip == null || hip.trim().isEmpty()) {
                 android.widget.Toast.makeText(this, "请先在首页填写控制端IP", android.widget.Toast.LENGTH_SHORT).show();
@@ -1964,7 +2066,7 @@ public class MainActivity extends Activity {
                 BridgeService.requestCards();
             } else {
                 // 没连 / 连错设备：用首页 IP 重连，onConnected 里会自动 requestCards。
-                String m = getSharedPreferences(PREF, MODE_PRIVATE).getString(KEY_MODE, "PHONE");
+                String m = embeddedMode==null ? getSharedPreferences(PREF, MODE_PRIVATE).getString(KEY_MODE, "PHONE") : "LOCAL_DATA";
                 if (m == null || m.isEmpty()) m = "PHONE";
                 startBridge(hip, m);
             }
@@ -2593,9 +2695,9 @@ public class MainActivity extends Activity {
         //  仅本地：从手机移除并记墓碑防同步复活，电视端保留该档案。
         //  本地与远程：额外发 carddel 让电视端一并删除。
         final String delName = o.optString("name", "此玩家档案");
-        button("删除本地（保留控制端档案）", v ->
+        if(embeddedMode==null)button("删除本地（保留控制端档案）", v ->
                 confirmDeleteCard(cardId, delName, false), false);
-        button("删除本地与控制端档案", v ->
+        button(embeddedMode==null?"删除本地与控制端档案":"删除玩家档案", v ->
                 confirmDeleteCard(cardId, delName, true), false);
         // 用户定稿(12-02 21:47)：返回按钮放到底部。
         button("返回玩家档案", v -> cardScreen(), false);
@@ -3121,12 +3223,25 @@ public class MainActivity extends Activity {
         return super.dispatchTouchEvent(ev);
     }
 
+    private void openCameraMode(String address){
+        if(address.isEmpty())return;
+        saveMode("NONE");
+        mode=Mode.CAMERA;
+        startBridge(address,"CAMERA");
+        startActivityForResult(new Intent(this,CameraPoseActivity.class),601);
+    }
+    @Override protected void onActivityResult(int requestCode,int resultCode,Intent data){
+        super.onActivityResult(requestCode,resultCode,data);
+        if(requestCode==601)home();
+
+    }
     @Override protected void onResume() {
         super.onResume();
         refreshA11yStatus();
+        if (page == Page.B && padListBox != null && padListBox.isAttachedToWindow()) renderPads();
         ui.removeCallbacks(statsTick); ui.post(statsTick);
         ui.removeCallbacks(antiBurnTick); ui.postDelayed(antiBurnTick, 55000);
-        if (mode != Mode.NONE) {
+        if (mode != Mode.NONE && mode!=Mode.CAMERA) {
             lastInteractionAt = System.currentTimeMillis();
             ui.removeCallbacks(idleTick); ui.post(idleTick);
         }
@@ -3141,9 +3256,10 @@ public class MainActivity extends Activity {
     }
     @Override protected void onDestroy() {
         ui.removeCallbacks(statsTick); ui.removeCallbacks(antiBurnTick);
-        ui.removeCallbacks(idleTick); ui.removeCallbacks(saverDriftTick);
+        ui.removeCallbacks(idleTick); ui.removeCallbacks(saverDriftTick); ui.removeCallbacks(saverHrTick);
         ui.removeCallbacks(hrTick);
         BridgeService.setNowPlayingCb(null);
+        if (embeddedMode != null && isFinishing()) stopBridge();
         super.onDestroy();
     }
 

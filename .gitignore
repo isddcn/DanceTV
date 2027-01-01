@@ -6,3 +6,8 @@ local.properties
 *.jks
 *.apk
 .idea/
+
+*.sqlite*
+*.db
+.env
+server/**/data/

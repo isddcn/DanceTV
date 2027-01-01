@@ -1,17 +1,25 @@
 plugins { id 'com.android.application' }
 
-def edition = "github"
-def fan = false
-def defaults = [:]
 android {
-    defaultConfig { buildConfigField "boolean", "PUBLIC_EDITION", (!fan).toString() }
-
+    // Direct distribution outside Google Play
+    lint { disable 'ExpiredTargetSdkVersion' }
+    sourceSets.main.java.srcDir(rootProject.file("../Shared/体感界面/src/main/java"))
+    sourceSets.main.java.srcDir(rootProject.file("../Controller/app/src/main/java"))
+    def legacyControllerSource = file("src/main/java/com/isdd/dancephone")
+    sourceSets.main.java.exclude { entry ->
+        entry.file.parentFile == legacyControllerSource && entry.name in ["MotionSender.java", "SensorHub.java"]
+    }
+    sourceSets.main.res.srcDir(layout.buildDirectory.dir("generated/embeddedControllerRes"))
+    sourceSets.main.java.srcDir(rootProject.file("../Shared/本机摄像头/src/main/java"))
+    sourceSets.main.assets.srcDir(layout.buildDirectory.dir("generated/localCameraModel"))
+    sourceSets.main.java.srcDir(rootProject.file("../Shared/摄像头手势/src/main/java"))
+    defaultConfig { buildConfigField "boolean", "PUBLIC_EDITION", "true" }
     buildFeatures { buildConfig true }
     defaultConfig {
-        if (!fan) applicationIdSuffix ".github"
-        versionNameSuffix "-" + edition
+        applicationIdSuffix ".github"
+        versionNameSuffix "-github"
         ["api","key","relay","page"].each { field ->
-            buildConfigField "String", "PRESET_" + field.toUpperCase(), groovy.json.JsonOutput.toJson(defaults[field] ?: "")
+            buildConfigField "String", "PRESET_" + field.toUpperCase(), groovy.json.JsonOutput.toJson("")
         }
     }
     namespace 'com.isdd.dancetv'
@@ -20,8 +28,8 @@ android {
         applicationId 'com.isdd.dancepad'
         minSdk 26
         targetSdk 28
-        versionCode (fan ? 1069 : 1070)
-        versionName '1.0009'
+        versionCode 1120
+        versionName '1.0034'
     }
     // 保持与既有渠道安装包相同的签名。发布前另行核对证书指纹。
     buildTypes {
@@ -34,7 +42,21 @@ android {
 }
 tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
 
+def localCameraModel = tasks.register("copyLocalCameraModel", Copy) {
+    from rootProject.file("../Controller/app/src/main/assets/pose_landmarker_lite.task")
+    into layout.buildDirectory.dir("generated/localCameraModel")
+}
+def embeddedControllerRes = tasks.register("copyEmbeddedControllerRes", Copy) {
+    from rootProject.file("../Controller/app/src/main/res")
+    include "values/strings.xml", "xml/accessibility_service_config.xml"
+    into layout.buildDirectory.dir("generated/embeddedControllerRes")
+}
+tasks.named("preBuild").configure {
+    dependsOn localCameraModel, embeddedControllerRes
+}
+
 dependencies {
+    implementation 'com.google.mediapipe:tasks-vision:0.10.14'
     implementation 'com.squareup.okhttp3:okhttp:3.12.13'
     implementation 'eu.agno3.jcifs:jcifs-ng:2.1.10'
     // Jetpack Media3 ExoPlayer（硬件解码优先 + 软解回退）

@@ -46,7 +46,7 @@ public final class BridgeService extends Service implements SensorHub.ImuCb, Mot
 
     /** 重新注册 IMU 监听（屏幕点亮 或 检测不到数据时调用）。 */
     private void reRegisterPadSensors() {
-        if (hub == null) return;
+        if (hub == null || "CAMERA".equals(mode)) return;
         try {
             hub.restartAll(!"PAD".equals(mode));
             imuWatchAt = SystemClock.elapsedRealtime(); // 重置观察起点，避免刚注册就反复触发
@@ -150,7 +150,7 @@ public final class BridgeService extends Service implements SensorHub.ImuCb, Mot
         selfHealThread = new Thread(() -> {
             while (selfHealRunning) {
                 try { Thread.sleep(4000); } catch (InterruptedException e) { break; }
-                if (hub == null || sender == null) continue;
+                if (hub == null || sender == null || "CAMERA".equals(mode)) continue;
                 // 两种卡住都要自愈：
                 //  ① 曾经出过数但现在停了（锁屏挂起）——以 lastImuAt 为准；
                 //  ② 从未出过数（注册时就被系统挂起）——以 imuWatchAt 为准。
@@ -192,9 +192,9 @@ public final class BridgeService extends Service implements SensorHub.ImuCb, Mot
         String ip = intent.getStringExtra(EXTRA_IP);
         mode = intent.getStringExtra(EXTRA_MODE);
         // 用户定稿(12-02 22:43)：桥梁服务【只认手机APP首页保存的 IP】。
-        // 曾在此硬编码旧电视 192.168.31.155 兜底：服务被系统重启(START_STICKY)或 intent 丢 IP 时
+        // 曾在此硬编码旧电视 192.0.2.1 兜底：服务被系统重启(START_STICKY)或 intent 丢 IP 时
         // 会连回旧电视（那台只有 isdd），导致点同步永远只拉到一张卡。彻底删掉该默认值。
-        String homeIp = getSharedPreferences("dancephone", MODE_PRIVATE).getString("tv_ip", "");
+        String homeIp = homeIp(this);
         // intent 里的 IP 只有在与首页一致时才用；否则一律以首页为准，
         // 防止旧启动残留的 IP 把桥接偷偷连回旧电视。
         if (homeIp == null || homeIp.isEmpty()) {
@@ -223,6 +223,11 @@ public final class BridgeService extends Service implements SensorHub.ImuCb, Mot
             updateNotif("手柄中转 · " + n + " 个手柄");
             // 启动即上报一次手柄名单（连接可能晚于启动；连上后 onConnected 还会再报一次）。
             ui.postDelayed(this::reportPadRoster, 300);
+        } else if("LOCAL_DATA".equals(mode)) {
+            updateNotif("玩家档案 · 本机");
+        } else if("CAMERA".equals(mode)) {
+            updateNotif("摄像头十键体感 · 等待连接");
+            ui.postDelayed(this::reportPadRoster,300);
         } else {
             if (hub.startPhone()) sensorWarning = false;
             else if (!sensorWarning) {
@@ -290,6 +295,7 @@ public final class BridgeService extends Service implements SensorHub.ImuCb, Mot
             phoneFrameCount++;
         }
         if (sender == null) return;
+        if ("CAMERA".equals(mode) || ("PHONE".equals(src) && cameraPhase != 0)) return;
         long sampled = ts / 1_000_000L;
         if (sampled <= 0 || sampled > lastImuAt + 25 || lastImuAt - sampled > 5000) sampled = lastImuAt;
         sender.sendFrame(src, outPid, sampled, gx, gy, gz, ax, ay, az);
@@ -297,8 +303,8 @@ public final class BridgeService extends Service implements SensorHub.ImuCb, Mot
     }
 
     @Override public void onConnected() {
-        connState = "已连接电视";
-        updateNotif(mode + " · 已连接电视");
+        connState = embeddedHost(this)&&!remoteTarget?"已接入本机":"已连接电视";
+        updateNotif(mode + " · "+connState);
         // 卡库以电视为主库：连接建立后由电视下发 cardspush，手机收到后覆盖本地（见 onCardsFromTv）。
         // 这里不主动上报，避免用手机旧库覆盖电视主库。
         // 但手柄名单必须主动上报：电视靠它知道接了几个手柄、在选角页给每台手柄预建名牌。
@@ -391,6 +397,7 @@ public final class BridgeService extends Service implements SensorHub.ImuCb, Mot
                 }
                 org.json.JSONObject item = new org.json.JSONObject();
                 item.put("pid", hpid);
+                if(pads.size()==1 && cardId.isEmpty()) item.put("preferredCard",phoneBindCard(this));
                 item.put("key", key);
                 item.put("cardId", cardId == null ? "" : cardId);
                 item.put("name", name);
@@ -410,6 +417,7 @@ public final class BridgeService extends Service implements SensorHub.ImuCb, Mot
         connState = "未连接 · " + reason;
         // ★断线立刻清掉 UI 状态：功能键在连接期间保持最后页面，断线才隐藏，避免闪一下就没
         uiPage = 0; uiRoomSong = false; uiRoomHost = false; uiRoomSel = false; uiStateAt = 0;
+        cameraPhase=0; cameraToken=0; cameraAvailable=false;
         // 断线期间上报的名单被 offer() 丢弃；清掉签名，重连后 onConnected 一定重发。
         lastPadRosterSig = "";
     }
@@ -426,6 +434,11 @@ public final class BridgeService extends Service implements SensorHub.ImuCb, Mot
         //   弹三选一（同步新增=合并 / 只保留手机端 / 只保留大屏端）由用户决定，不再静默覆盖。
         //   用户做选择后两端即同步，下次无差异不再弹；空库忽略，防止误清空。
         try {
+            if (embeddedHost(this)&&!remoteTarget) {
+                // Both activities use the same preferences. Never restore a stale roster over local edits.
+                ui.post(() -> { if(cardsCbListener!=null)cardsCbListener.onCardsFromTv(); });
+                return;
+            }
             org.json.JSONArray tvArr = new org.json.JSONArray(cardsJson);
             if (tvArr.length() == 0) return;   // 空库忽略，防止误清空
             org.json.JSONObject summary = PhonePrefs.diffSummary(this, tvArr);
@@ -511,7 +524,8 @@ public final class BridgeService extends Service implements SensorHub.ImuCb, Mot
 
     @Override public void onBindBack(String key, int pid, String cardId) {
         // 电视换卡成功：更新本地绑定，下次按键 sendBoundCard 就发新卡，不会把卡打回旧的。
-        if (key != null && !key.isEmpty()) PhonePrefs.setPadBind(this, key, cardId == null ? "" : cardId);
+        if (pid == PhonePrefs.phonePid(this) && ("PHONE".equals(key)||key==null||key.isEmpty())) setPhoneBindCard(this,cardId);
+        else if (key != null && !key.isEmpty()) PhonePrefs.setPadBind(this, key, cardId == null ? "" : cardId);
         ui.post(() -> {
             if (bindBackListener != null) bindBackListener.onBindBack(key, pid, cardId);
         });
@@ -537,6 +551,14 @@ public final class BridgeService extends Service implements SensorHub.ImuCb, Mot
     // ★房间2.0：房间歌曲页/房主标志（遥控页据此隐藏玩家的确认键）
     private static volatile boolean uiRoomSong = false, uiRoomHost = false, uiRoomSel = false;
     private static volatile long uiStateAt = 0;
+    private static volatile int cameraPhase=0,cameraToken=0;
+    private static volatile boolean cameraAvailable;
+    @Override public void onCameraPhase(int phase,int token) {cameraToken=token;cameraPhase=phase;}
+    @Override public void onCameraAvailable(boolean available) {cameraAvailable=available;}
+    public static int cameraPhase(){return cameraPhase;}
+    public static int cameraToken(){return cameraToken;}
+    public static boolean cameraAvailable(){return uiStateFresh()&&cameraAvailable&&cameraPhase==0&&isConnectedToTv();}
+    static MotionSender cameraSender(){BridgeService service=instance;return service==null?null:service.sender;}
     private static uiStateCb uiStateListener;
     public interface uiStateCb { void onUiState(); }
     public static void setUiStateCb(uiStateCb cb) { uiStateListener = cb; }
@@ -628,7 +650,14 @@ public final class BridgeService extends Service implements SensorHub.ImuCb, Mot
     }
 
     /** 首页保存的 IP（桥梁服务的唯一连接目标）。 */
+    private static volatile boolean remoteTarget;
+    public static void setRemoteTarget(boolean external){remoteTarget=external;}
+    static boolean embeddedHost(android.content.Context c){
+        String id=c.getPackageName();
+        return "com.isdd.dancepad".equals(id)||"com.isdd.dancepad.github".equals(id);
+    }
     public static String homeIp(android.content.Context c) {
+        if(embeddedHost(c)&&!remoteTarget)return "127.0.0.1";
         String ip = c.getSharedPreferences("dancephone", MODE_PRIVATE).getString("tv_ip", "");
         return ip == null ? "" : ip.trim();
     }
@@ -675,6 +704,8 @@ public final class BridgeService extends Service implements SensorHub.ImuCb, Mot
     /** 由 Activity 或无障碍服务转发来的按键（手柄或手机虚拟键），透传给电视。
      *  PAD 来源先按该手柄的映射表把物理键翻译成电视导航键（换玩家档案=虚拟键1000）。 */
     public static void relayKey(String src, int pid, int kc, int action) {
+        BridgeService current=instance;
+        if(current!=null&&"CAMERA".equals(current.mode))return;
         long now = System.currentTimeMillis();
         synchronized (KEY_DEDUP) {
             if (now - dedupAt < 25 && pid == dedupPid && kc == dedupKc && action == dedupAction) return;

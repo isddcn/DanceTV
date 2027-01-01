@@ -36,6 +36,13 @@ public final class MotionServer {
     public static final int KEY_VOLUME_DOWN = 1006;
 
     public interface FrameCb {
+        default void onCameraReady(int token) {}
+        default void onCameraRecalibrate(int pid,int token) {}
+        default void onCameraRequest(int pid) {}
+        default void onCameraCancel(int token) {}
+        default void onCameraProgress(int token,int progress,String status) {}
+        default void onCameraMotion(int pid,int token,long ts,float angularSpeed) {}
+        default void onCameraPose(int pid,int token,int state,float[][] points,long ts,long sampled,float aspect,float[][] spatial) {}
         /** src: PHONE/PAD；coach: 0/1；padId：手柄 id；tsTv：换算到电视时钟的采样时刻(ms)；
          *  gx/gy/gz rad/s；ax/ay/az m/s² */
         void onFrame(String src, int coach, int padId, long tsTv,
@@ -205,6 +212,10 @@ public final class MotionServer {
                 np.put("title", ""); np.put("artist", ""); np.put("version", ""); np.put("cover", "");
             }
             writeFrame(writer, np);
+            long lastCameraAck = 0;
+            long lastPoseTime = 0;
+            int requestedCameraPid=-1;
+            float[][] lastArms = null;
             String line;
             while (running && (line = reader.readLine()) != null) {
                 try {
@@ -266,6 +277,61 @@ public final class MotionServer {
                         int kc = o.optInt("kc", 0);
                         int action = o.optInt("a", 1);
                         if (cb != null) cb.onKey(src, pid, kc, action);
+                    } else if ("camera_request".equals(t)) {
+                        requestedCameraPid=o.optInt("pid",-1);if(cb!=null)cb.onCameraRequest(requestedCameraPid);
+                    } else if ("camera_cancel".equals(t)) {
+                        if(requestedCameraPid>0&&cb!=null)cb.onCameraCancel(o.optInt("token",0));
+                    } else if ("camera_recalibrate".equals(t)) {
+                        int pid=o.optInt("pid",-1);
+                        if(pid>0&&pid==requestedCameraPid&&cb!=null)
+                            cb.onCameraRecalibrate(pid,o.optInt("token",0));
+                    } else if ("camera_progress".equals(t)) {
+                        if(requestedCameraPid>0&&cb!=null)cb.onCameraProgress(o.optInt("token",-1),Math.max(0,Math.min(100,o.optInt("progress"))),o.optString("status",""));
+                    } else if ("camera_ready".equals(t)) {
+                        if (requestedCameraPid>0&&cb != null) cb.onCameraReady(o.optInt("token", -1));
+                    } else if ("camera".equals(t)) {
+                        org.json.JSONArray points = o.optJSONArray("points");
+                        int count=points==null?0:points.length();
+                        if (count!=17 && count!=33) continue;
+                        int visible = 0;
+                        for (int i = 0; i < count; i++) {
+                            org.json.JSONArray point = points.optJSONArray(i);
+                            if (point != null && point.length() == 3 && point.optDouble(2,0) >= .3) visible++;
+                        }
+                        long now = SystemClock.elapsedRealtime();
+                        if (now - lastCameraAck >= 500) {
+                            lastCameraAck = now;
+                            android.util.Log.i(TAG, "Camera pose received: " + visible + "/"+count);
+                            JSONObject ack = new JSONObject().put("t", "camera_ack").put("visible", visible);
+                            writeFrame(writer, ack);
+                        }
+                        int pid=o.optInt("pid",-1),token=o.optInt("token",-1),state=o.optInt("state",0);
+                        if(pid<=0||pid!=requestedCameraPid)continue;
+                        if(count==33 && cb!=null) {
+                            float[][] pose=new float[33][3];
+                            for(int i=0;i<33;i++){org.json.JSONArray point=points.optJSONArray(i);if(point!=null)for(int j=0;j<3;j++)pose[i][j]=(float)point.optDouble(j,0);}
+                            org.json.JSONArray xyz=o.optJSONArray("world");
+                            float[][] spatial=null;
+                            if(state==1&&xyz!=null&&xyz.length()==33){
+                                spatial=new float[33][4];
+                                for(int i=0;i<33;i++){
+                                    org.json.JSONArray row=xyz.optJSONArray(i);
+                                    if(row!=null&&row.length()>=4)for(int j=0;j<4;j++)spatial[i][j]=(float)row.optDouble(j,Double.NaN);
+                                }
+                            }
+                            cb.onCameraPose(pid,token,state,pose,now,o.optLong("ts",now),(float)o.optDouble("aspect",.6),spatial);
+                        }
+                        if(state!=1){lastArms=null;lastPoseTime=0;continue;}
+                        org.json.JSONArray world=o.optJSONArray("world");
+                        if (world!=null && world.length()==33) {
+                            float[][] arms={armVector(world,13,15),armVector(world,14,16),armVector(world,11,13),armVector(world,12,14),armVector(world,23,25),armVector(world,24,26),armVector(world,25,27),armVector(world,26,28)};
+                            long sample=o.optLong("ts",now), dt=sample-lastPoseTime;
+                            if(lastArms!=null && dt>=20 && dt<=250 && cb!=null) {
+                                float speed=-1;for(int i=0;i<arms.length;i++)speed=Math.max(speed,angularSpeed(lastArms[i],arms[i],dt)*(i>=4?.8f:1f));
+                                if(speed>=0)cb.onCameraMotion(pid,token,sample,speed);
+                            }
+                            lastArms=arms; lastPoseTime=sample;
+                        }
                     } else if ("m".equals(t)) {
                         String src = o.optString("src", "PHONE");
                         int coach = o.optInt("coach", 0);
@@ -285,10 +351,34 @@ public final class MotionServer {
         }
     }
 
+    private static float[] armVector(org.json.JSONArray points,int elbow,int wrist) {
+        org.json.JSONArray a=points.optJSONArray(elbow),b=points.optJSONArray(wrist);
+        if(a==null||b==null||a.optDouble(3,0)<.5||b.optDouble(3,0)<.5)return null;
+        float[] v=new float[3]; double norm=0;
+        for(int i=0;i<3;i++){v[i]=(float)(b.optDouble(i,Double.NaN)-a.optDouble(i,Double.NaN));norm+=v[i]*v[i];}
+        if(Double.isNaN(norm)||Double.isInfinite(norm)||norm<.0001)return null;
+        float length=(float)Math.sqrt(norm);for(int i=0;i<3;i++)v[i]/=length;
+        return v;
+    }
+
+    private static float angularSpeed(float[] a,float[] b,long dt) {
+        if(a==null||b==null)return -1;
+        double dot=a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+        return (float)Math.min(12,Math.acos(Math.max(-1,Math.min(1,dot)))*1000/dt);
+    }
+
+    public void pushCameraPhase(int phase,int token) {
+        pushCameraPhase(phase,token,false);
+    }
+    public void pushCameraPhase(int phase,int token,boolean available) {
+        try { broadcast(new JSONObject().put("t","camera_phase").put("phase",phase).put("token",token).put("available",available)); }
+        catch(Exception ignored) {}
+    }
+
     private static void writeFrame(BufferedWriter writer, JSONObject o) {
         if (writer == null) return;
         try {
-            writer.write(o.toString()); writer.newLine(); writer.flush();
+            synchronized(writer){writer.write(o.toString()); writer.newLine(); writer.flush();}
         } catch (Exception ignored) {}
     }
 

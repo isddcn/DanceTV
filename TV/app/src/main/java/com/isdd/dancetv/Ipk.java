@@ -98,10 +98,18 @@ final class Ipk implements Closeable {
     byte[] read(Entry e, int limit) throws IOException {
         if(e.size>limit || e.stored>limit) throw new IOException("Entry too large");
         f.seek(e.offset); byte[] raw=new byte[(int)e.stored]; f.readFully(raw);
-        InputStream in=e.compressed?new InflaterInputStream(new ByteArrayInputStream(raw)):new ByteArrayInputStream(raw);
-        ByteArrayOutputStream out=new ByteArrayOutputStream(); byte[] buf=new byte[8192]; int n,total=0;
-        while((n=in.read(buf))!=-1) { total+=n; if(total>limit || total>e.size) throw new IOException("Invalid expanded size"); out.write(buf,0,n); }
-        if(total!=e.size) throw new IOException("Truncated entry"); return out.toByteArray();
+        if (!e.compressed) return raw;
+        byte[] expanded = new byte[(int) e.size];
+        try (InputStream in = new InflaterInputStream(new ByteArrayInputStream(raw))) {
+            int offset = 0;
+            while (offset < expanded.length) {
+                int count = in.read(expanded, offset, expanded.length - offset);
+                if (count < 0) throw new IOException("Truncated entry");
+                offset += count;
+            }
+            if (in.read() != -1) throw new IOException("Invalid expanded size");
+        }
+        return expanded;
     }
     JSONObject json(String suffix) throws Exception { return new JSONObject(new String(read(find(suffix),4_000_000),StandardCharsets.UTF_8)); }
     public void close() throws IOException { f.close(); }

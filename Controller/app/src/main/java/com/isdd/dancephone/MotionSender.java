@@ -34,6 +34,8 @@ public final class MotionSender {
         void onCardsFromTv(String cardsJson);
         /** 电视进选角页主动请求手柄名单：手机应立即强制重发，兜底名单帧丢失导致名牌不显示。 */
         default void onRequestPads() {}
+        default void onCameraPhase(int phase, int token) {}
+        default void onCameraAvailable(boolean available) {}
         /** 电视当前 UI 状态：遥控页据此显示功能键当前功能、隐藏无效键。
          *  ★房间2.0：roomSong=房间歌曲页，roomHost=房主——玩家隐藏确认键。 */
         default void onUiState(int page, int sortMode, boolean desc, boolean sportOn, boolean pkReady, boolean fav,
@@ -48,6 +50,7 @@ public final class MotionSender {
     private volatile boolean running = false;
     private volatile long clockOffsetMs = 0;   // 电视时钟 - 手机时钟
     private volatile long lastRttMs = -1;
+    private volatile long lastCameraAck;
     // 已选角色快照：连接建立/重连后自动补发，避免选角早于连接时丢帧。
     // key = src + ":" + pid（PHONE 固定 pid=0；PAD 用 deviceId），value = {coach, cardId, name, color, avatar}
     private final java.util.LinkedHashMap<String, JSONObject> selections = new java.util.LinkedHashMap<>();
@@ -85,6 +88,7 @@ public final class MotionSender {
 
     public long getOffsetMs() { return clockOffsetMs; }
     public long getRttMs() { return lastRttMs; }
+    public boolean hasRecentCameraAck() { return lastCameraAck > 0 && SystemClock.elapsedRealtime() - lastCameraAck < 2500; }
     /** 当前连接目标 IP（玩家档案页据此校验是否连到了首页填的地址）。 */
     public String getHost() { return host; }
 
@@ -147,9 +151,15 @@ public final class MotionSender {
                         long t3 = SystemClock.elapsedRealtime();
                         long off = ((s1 - c) + (s2 - t3)) / 2;
                         long rtt = (t3 - c) - (s2 - s1);
+                        // Embedded game and controller share the same elapsedRealtime epoch.
+                        if ("127.0.0.1".equals(host)) off=0;
                         clockOffsetMs = off;
                         lastRttMs = rtt;
                         if (listener != null) listener.onClock(off, rtt);
+                    } else if ("camera_phase".equals(o.optString("t"))) {
+                        if (listener != null) { listener.onCameraPhase(o.optInt("phase"), o.optInt("token")); listener.onCameraAvailable(o.optBoolean("available",false)); }
+                    } else if ("camera_ack".equals(o.optString("t"))) {
+                        lastCameraAck = SystemClock.elapsedRealtime();
                     } else if ("np".equals(o.optString("t"))) {
                         String title = o.optString("title", "");
                         String artist = o.optString("artist", "");
@@ -370,6 +380,49 @@ public final class MotionSender {
             o.put("gx", gx); o.put("gy", gy); o.put("gz", gz);
             o.put("ax", ax); o.put("ay", ay); o.put("az", az);
             offer(o);
+        } catch (Exception ignored) {}
+    }
+
+    public void sendCameraReady(int token) {
+        try { offer(new JSONObject().put("t", "camera_ready").put("token", token)); }
+        catch (Exception ignored) {}
+    }
+
+    public void sendCameraRequest(int pid) {
+        try { offer(new JSONObject().put("t","camera_request").put("pid",pid)); } catch(Exception ignored) {}
+    }
+    public void sendCameraRecalibrate(int pid,int token){
+        try{offer(new JSONObject().put("t","camera_recalibrate").put("pid",pid).put("token",token));}
+        catch(Exception ignored){}
+    }
+
+    public void sendCameraCancel(int token) {
+        try { offer(new JSONObject().put("t","camera_cancel").put("token",token)); } catch(Exception ignored) {}
+    }
+    public void sendCameraProgress(int token,int progress,String status) {
+        try { offer(new JSONObject().put("t","camera_progress").put("token",token).put("progress",progress).put("status",status)); } catch(Exception ignored) {}
+    }
+
+    public void sendPose(long tsPhone, float[][] points, float[][] world) {
+        sendPose(tsPhone,points,world,"CAMERA",-1,-1,0,1f);
+    }
+    public void sendPose(long tsPhone, float[][] points, float[][] world,String source,int pid,int token,int state,float aspect) {
+        if (!isConnected() || points == null || points.length != 33 || world == null || world.length != 33 || queue.size() > 8) return;
+        try {
+            org.json.JSONArray landmarks = new org.json.JSONArray();
+            for (float[] point : points) {
+                landmarks.put(new org.json.JSONArray().put(point[0]).put(point[1]).put(point[2]));
+            }
+            JSONObject frame = new JSONObject();
+            frame.put("t", "camera");
+            frame.put("src",source);
+            frame.put("pid",pid);frame.put("token",token);frame.put("state",state);frame.put("aspect",aspect);
+            frame.put("ts", tsPhone + clockOffsetMs);
+            frame.put("points", landmarks);
+            org.json.JSONArray coordinates = new org.json.JSONArray();
+            for (float[] point : world) coordinates.put(new org.json.JSONArray().put(point[0]).put(point[1]).put(point[2]).put(point[3]));
+            frame.put("world", coordinates);
+            offer(frame);
         } catch (Exception ignored) {}
     }
 }

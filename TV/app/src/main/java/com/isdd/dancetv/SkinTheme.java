@@ -67,6 +67,19 @@ public final class SkinTheme {
 
     public String name = "default";
     public String displayName = "默认";
+    public String language="zh-Hans",languageName="简体中文";
+    public JSONObject strings;
+    public static String langLabel(JSONObject o){
+        String tag=o.optString("language","zh-Hans").replace('_','-');
+        String name=o.optString("languageName","").trim();
+        if(!name.isEmpty())return name;
+        if(tag.equalsIgnoreCase("zh-TW")||tag.startsWith("zh-Hant"))return "繁體中文";
+        if(tag.startsWith("en"))return "English";
+        if(tag.startsWith("ja"))return "日本語";
+        if(tag.startsWith("es"))return "Español";
+        if(tag.startsWith("ko"))return "한국어";
+        return "简体中文";
+    }
     public String bgFile = "bg.mp4";   // 循环视频背景（已模糊预处理），空字符串表示纯色背景
     public String bgmFile = "bgm.mp3";
     public ArrayList<String> loadingHints = new ArrayList<>(); // 选角页随机加载提示（skin.json 顶层 loadingHints）
@@ -174,6 +187,9 @@ public final class SkinTheme {
         try {
             JSONObject o = new JSONObject(new String(readAll(in), "UTF-8"));
             t.displayName = o.optString("name", t.name);
+            t.language=o.optString("language","zh-Hans");
+            t.languageName=langLabel(o);
+            t.strings=o.optJSONObject("strings");
             t.bgFile = o.optString("bg", "bg.mp4");
             t.bgmFile = o.optString("bgm", "bgm.mp3");
             // 选角页加载提示：皮肤里写 "loadingHints": ["...", "..."]，每次随机取一条。
@@ -374,90 +390,24 @@ public final class SkinTheme {
         Collections.sort(kcalFoods, (a, b) -> Integer.compare(a.kcal, b.kcal));
     }
 
-    /** 消耗热量→食物文案：最多两种食物叠加（用户定稿 12-06 18:43，覆盖旧的多品 DP）。
-     *  候选只枚举「1 种」与「2 种」组合；评分保持：等价链在 nearKcal 内优先 → 总份数少 → 误差小。
-     *  这样 708 千卡不再是「巧克力加坚果加泡面」三种，而是退到最接近的两种。 */
+    /** 每次仅换算一种食物，误差相近时优先较少份数。 */
     public String equivalentText(int kcal) {
-        if (kcal <= 0 || kcalFoods == null || kcalFoods.isEmpty()) return "";
-        int nf = kcalFoods.size();
-        // 大数值：最大一种取整份 + 剩余最接近的另一种一份，最多两种，避免枚举爆炸。
-        if (kcal > 2000) {
-            ArrayList<String> big = new ArrayList<>();
-            Food f1 = kcalFoods.get(nf - 1);          // 已按 kcal 升序
-            int n1 = kcal / f1.kcal;
-            if (n1 > 0) big.add(foodPart(f1, n1));
-            int rem = kcal - n1 * f1.kcal;
-            if (rem > 0) {
-                Food f2 = null; int bd = Integer.MAX_VALUE;
-                for (Food f : kcalFoods) {
-                    if (f == f1) continue;
-                    int d = Math.abs(f.kcal - rem);
-                    if (d < bd) { bd = d; f2 = f; }
-                }
-                if (f2 != null) big.add(foodPart(f2, 1));
-            }
-            if (big.isEmpty()) big.add(foodPart(kcalFoods.get(0), 1));
-            return kcalPrefix + joinParts(big);
+        if(kcal<=0||kcalFoods==null)return "";
+        Food best=null;int count=0;long cost=Long.MAX_VALUE;
+        for(Food f:kcalFoods){
+            if(f.kcal<=0)continue;
+            int n=Math.max(1,Math.round(kcal/(float)f.kcal));
+            long diff=Math.abs((long)n*f.kcal-kcal);
+            long rank=(diff<=kcalNear?0:diff*10000000L)+n*100L+diff;
+            if(rank<cost){best=f;count=n;cost=rank;}
         }
-
-        final int tol = Math.max(kcalNear, 20);
-        int bi = -1, biN = 0, bj = -1, bjN = 0;
-        int bCnt = Integer.MAX_VALUE, bDiff = Integer.MAX_VALUE;
-        boolean bPure = false;
-        for (int i = 0; i < nf; i++) {
-            Food fi = kcalFoods.get(i);
-            // ① 单品（份数在最优整数附近 ±2）
-            int guess = Math.max(1, Math.round((float) kcal / fi.kcal));
-            for (int ni = Math.max(1, guess - 2); ni <= guess + 2; ni++) {
-                int d = Math.abs(ni * fi.kcal - kcal);
-                if (d > tol) continue;
-                boolean pure = fi.chain && d <= kcalNear;
-                int tier = pure ? 0 : 1;
-                int btier = (bPure && bDiff <= kcalNear) ? 0 : 1;
-                boolean better = bi < 0 || tier < btier
-                        || (tier == btier && ni < bCnt)
-                        || (tier == btier && ni == bCnt && d < bDiff);
-                if (better) { bi = i; biN = ni; bj = -1; bjN = 0; bCnt = ni; bDiff = d; bPure = pure; }
-            }
-            // ② 两种组合 fi*ni + fj*nj（只枚举 i<j，保证不超过两种）
-            for (int j = i + 1; j < nf; j++) {
-                Food fj = kcalFoods.get(j);
-                int maxNi = Math.max(1, kcal / fi.kcal);
-                for (int ni = 1; ni <= maxNi; ni++) {
-                    int rest = kcal - ni * fi.kcal;
-                    if (rest <= 0) break;
-                    int gj = Math.max(1, Math.round((float) rest / fj.kcal));
-                    for (int nj = Math.max(1, gj - 1); nj <= gj + 1; nj++) {
-                        int d = Math.abs(ni * fi.kcal + nj * fj.kcal - kcal);
-                        if (d > tol) continue;
-                        boolean pure = fi.chain && fj.chain && d <= kcalNear;
-                        int tier = pure ? 0 : 1;
-                        int btier = (bPure && bDiff <= kcalNear) ? 0 : 1;
-                        int cnt = ni + nj;
-                        boolean better = bi < 0 || tier < btier
-                                || (tier == btier && cnt < bCnt)
-                                || (tier == btier && cnt == bCnt && d < bDiff);
-                        if (better) { bi = i; biN = ni; bj = j; bjN = nj; bCnt = cnt; bDiff = d; bPure = pure; }
-                    }
-                }
-            }
-        }
-        if (bi < 0) {
-            // 兜底：最接近的单个食物
-            Food near = null; int bd = Integer.MAX_VALUE;
-            for (Food f : kcalFoods) {
-                int d = Math.abs(f.kcal - kcal);
-                if (d < bd) { bd = d; near = f; }
-            }
-            return near == null ? "" : kcalPrefix + foodPart(near, 1);
-        }
-        ArrayList<String> parts = new ArrayList<>();
-        parts.add(foodPart(kcalFoods.get(bi), biN));
-        if (bj >= 0) parts.add(foodPart(kcalFoods.get(bj), bjN));
-        return kcalPrefix + joinParts(parts);
+        if(best==null)return "";
+        if(language.equals("ja"))return best.name+" × "+count+" 相当";
+        if(language.equals("ko"))return best.name+" × "+count+" 분량";
+        if(language.equals("en")||language.equals("es"))return kcalPrefix+count+" × "+best.name;
+        return kcalPrefix+foodPart(best,count);
     }
 
-    /** 一份食物的显示文本：有 desc 用自带克数/规格（如「150克的鸡胸肉」），否则「1个煮鸡蛋」。 */
     private static String foodPart(Food f, int n) {
         if (!f.desc.isEmpty()) return (n > 1 ? n + "份" : "") + f.desc;
         return n + f.unit + f.name;

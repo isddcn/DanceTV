@@ -149,17 +149,30 @@ public final class MotionController {
         f.addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED);
         f.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
         try {
-            if (Build.VERSION.SDK_INT >= 33) c.registerReceiver(scanReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+            if (Build.VERSION.SDK_INT >= 33) c.registerReceiver(scanReceiver, f, Context.RECEIVER_EXPORTED);
             else c.registerReceiver(scanReceiver, f);
-        } catch (Exception e) { cb.onError("注册蓝牙接收器失败：" + e.getMessage()); return false; }
-        if (a.isDiscovering()) a.cancelDiscovery();
-        if (!a.startDiscovery()) { cb.onError("启动扫描失败"); return false; }
-        return true;
+        } catch (Exception e) {
+            scanReceiver=null;
+            cb.onError("注册蓝牙接收器失败：" + e.getMessage());
+            return false;
+        }
+        try {
+            if (a.startDiscovery()) return true;
+            cb.onError("启动扫描失败");
+        } catch (SecurityException denied) {
+            cb.onError("未获得蓝牙扫描权限");
+        }
+        stopScan(c);
+        return false;
+    }
+
+    public void stopDiscovery() {
+        BluetoothAdapter a=BluetoothAdapter.getDefaultAdapter();
+        if(a!=null)try{if(a.isDiscovering())a.cancelDiscovery();}catch(SecurityException ignored){}
     }
 
     public void stopScan(Context c) {
-        BluetoothAdapter a = BluetoothAdapter.getDefaultAdapter();
-        if (a != null) { try { if (a.isDiscovering()) a.cancelDiscovery(); } catch (Exception ignored) {} }
+        stopDiscovery();
         if (scanReceiver != null) {
             try { c.unregisterReceiver(scanReceiver); } catch (Exception ignored) {}
             scanReceiver = null;
@@ -178,6 +191,7 @@ public final class MotionController {
         try {
             BluetoothDevice d = a.getRemoteDevice(mac);
             if (d.getBondState() == BluetoothDevice.BOND_BONDED) { cb.onBond(mac, BluetoothDevice.BOND_BONDED); return; }
+            stopDiscovery();
             if (!d.createBond()) cb.onError("配对请求失败");
         } catch (SecurityException se) { cb.onError("无配对权限：" + se.getMessage()); }
         catch (Exception e) { cb.onError("配对失败：" + e.getMessage()); }
@@ -227,7 +241,7 @@ public final class MotionController {
     }
 
     /** 取设备蓝牙 MAC（唯一、跨重连不变），反射兼容各版本。 */
-    private static String btMac(InputDevice d) {
+    static String btMac(InputDevice d) {
         if (d == null) return null;
         String[] methodNames = {"getBluetoothAddress", "getUniqueId"};
         for (String mn : methodNames) {
@@ -294,7 +308,11 @@ public final class MotionController {
     private final java.util.Map<Integer, GyroStream> gyroStreams = new java.util.HashMap<>();
 
     /** deviceId=手柄 id；内部自动解析它的 IMU 附属设备。可多次调用启动多个手柄，互不覆盖。 */
+    interface MotionCb { void sample(float x,float y,float z,float ax,float ay,float az); }
     public boolean startGyro(int deviceId, final GyroCb cb) {
+        return startMotion(deviceId,(x,y,z,ax,ay,az)->cb.onGyro(x,y,z));
+    }
+    boolean startMotion(int deviceId, final MotionCb cb) {
         if (Build.VERSION.SDK_INT < 31) return false;
         InputDevice d = InputDevice.getDevice(deviceId);
         if (d == null) return false;
@@ -305,15 +323,23 @@ public final class MotionController {
         final Sensor gyro = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
         if (gyro == null) return false;
         stopGyro(deviceId);
+        final Sensor accel=sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
         SensorEventListener listener = new SensorEventListener() {
+            float ax,ay,az; long stamp;
             @Override public void onSensorChanged(SensorEvent e) {
-                if (e.sensor == gyro && e.values.length >= 3) cb.onGyro(e.values[0], e.values[1], e.values[2]);
+                if(e.values.length<3)return;
+                if(e.sensor==accel){ax=e.values[0];ay=e.values[1];az=e.values[2];stamp=e.timestamp;return;}
+                if(e.sensor==gyro){
+                    boolean valid=Math.abs(e.timestamp-stamp)<100000000L&&stamp!=0;
+                    cb.sample(e.values[0],e.values[1],e.values[2],valid?ax:0,valid?ay:0,valid?az:0);
+                }
             }
             @Override public void onAccuracyChanged(Sensor s, int a) {}
         };
         GyroStream gs = new GyroStream(); gs.sm = sm; gs.listener = listener;
         gyroStreams.put(deviceId, gs);
-        sm.registerListener(listener, gyro, SensorManager.SENSOR_DELAY_GAME);
+        if(!sm.registerListener(listener,gyro,SensorManager.SENSOR_DELAY_GAME)){stopGyro(deviceId);return false;}
+        if(accel!=null)sm.registerListener(listener,accel,SensorManager.SENSOR_DELAY_GAME);
         return true;
     }
 
@@ -342,14 +368,14 @@ public final class MotionController {
         if (ad <= Math.min(380L, durationMs * 90 / 100)) return "C";
         return "D";
     }
-    /** 权重×10：完美A=10(1.0)、很棒B=8(0.8)、不错C=5(0.5)、还行D=0(不加分)、失误E=-5(扣分)、黄金G=20(双倍A)。 */
+    /** 权重×10：完美A=10(1.0)、很棒B=8(0.8)、不错C=5(0.5)、还行D=0(不加分)、失误X/E=0、黄金G=20(双倍A)。 */
     public static int points(String g) {
         if ("Y".equals(g)) return 20; // 黄金动作 G：双倍A（2.0 权重）
         if ("A".equals(g)) return 10;
         if ("B".equals(g)) return 8;
         if ("C".equals(g)) return 5;
         if ("D".equals(g)) return 0;
-        if ("X".equals(g) || "E".equals(g)) return -5; // 漏挥/失误扣分：半个C
+        if ("X".equals(g) || "E".equals(g)) return 0; // 失误只丢失本次得分
         return 0;
     }
     /** 中文评级显示名。 */

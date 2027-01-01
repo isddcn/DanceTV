@@ -31,21 +31,18 @@ import javax.net.ssl.X509TrustManager;
  * 电视端 → 云端 wss 中继客户端（网页体感跨网通道）。
  *
  * 电视在内网 NAT 后，公网手机连不进来，所以电视主动外连：
- *   wss://relay.invalid/wmrelay
+ *
  *   连上发 register(role=tv, code=6位配对码)，保持长连接。
- * 手机浏览器扫二维码打开 https://relay.invalid/wm/?code=配对码，
+ * 手机浏览器扫二维码打开 ?code=配对码，
  *   经同一中继 join 后，手机的体感/按键帧被中继原样转发到电视；
  *   本类解析后喂给 MotionServer.FrameCb——与原生 8898 链路完全共用判定。
  *
- * 证书：内置 relay.invalid 叶证书公钥(SPKI)做 pin，Android 6 老电视缺新根也能连。
+
  */
 public final class WebRelayClient {
     private static final String TAG = "WebRelayClient";
     private static final String GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-    /** relay.invalid 叶证书 SPKI(PublicKey DER) 的 base64。证书续期只要公钥不变就有效。 */
-    private static final String PIN_PUB_B64 =
-            "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2JB1aDh/kIlLqHNGP49oY0Y2vRECCuTdWmNxHuOSYSBETo6K+i5L0fK5NWmGu/7gfrVdKVPZlceET2Kbfp6qRA==";
 
     public interface Listener {
         /** 配对码生成/变化时回调，UI 据此显示二维码。 */
@@ -110,17 +107,13 @@ public final class WebRelayClient {
                 int PORT = endpoint.getPort() < 0 ? 443 : endpoint.getPort();
                 String PATH = endpoint.getRawPath().isEmpty() ? "/" : endpoint.getRawPath();
                 String authority = endpoint.getRawAuthority();
-                boolean preset = Online.relay.equals(BuildConfig.PRESET_RELAY);
-                SSLSocketFactory f = preset ? pinnedFactory() : null;
-                SSLSocket s = f != null
-                        ? (SSLSocket) f.createSocket(HOST, PORT)
-                        : (SSLSocket) SSLSocketFactory.getDefault().createSocket(HOST, PORT);
+                SSLSocket s = (SSLSocket) SSLSocketFactory.getDefault().createSocket(HOST, PORT);
                 socket = s;
                 if (!running) { s.close(); return; }
                 s.setSoTimeout(15000);
                 s.setTcpNoDelay(true);
                 s.startHandshake();
-                if (f == null && !javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier().verify(HOST, s.getSession()))
+                if (!javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier().verify(HOST, s.getSession()))
                     throw new IOException("中继证书与域名不匹配");
                 out = s.getOutputStream();
                 InputStream in = s.getInputStream();
@@ -151,7 +144,7 @@ public final class WebRelayClient {
                 s.setSoTimeout(65000);
                 sendText(reg.toString());
                 phoneOnline = false;
-                
+
 
 
                 // 读帧循环
@@ -263,38 +256,6 @@ public final class WebRelayClient {
         synchronized (writeLock) {
             if (out != null) { try { out.close(); } catch (Exception ignored) {} out = null; }
             if (socket != null) { try { socket.close(); } catch (Exception ignored) {} socket = null; }
-        }
-    }
-
-    // ===== SPKI pin：只信任 relay.invalid 这张叶证书公钥 =====
-    private static SSLSocketFactory pinnedFactory() {
-        try {
-            byte[] der = Base64.decode(PIN_PUB_B64, Base64.DEFAULT);
-            CertificateFactory cf = CertificateFactory.getInstance("X.509");
-            ECPublicKey pinKey = (ECPublicKey) java.security.KeyFactory.getInstance("EC")
-                    .generatePublic(new java.security.spec.X509EncodedKeySpec(der));
-            final ECPublicKey finalPin = pinKey;
-            TrustManager[] tms = new TrustManager[]{new X509TrustManager() {
-                @Override public void checkClientTrusted(X509Certificate[] chain, String authType) {}
-                @Override public void checkServerTrusted(X509Certificate[] chain, String authType)
-                        throws java.security.cert.CertificateException {
-                    if (chain == null || chain.length == 0) throw new java.security.cert.CertificateException("empty chain");
-                    // 校验叶证书公钥是否等于 pin（链里任一张匹配也可，兼容中间证书轮换）
-                    for (X509Certificate c : chain) {
-                        try {
-                            if (c.getPublicKey().equals(finalPin)) return;
-                        } catch (Exception ignored) {}
-                    }
-                    throw new java.security.cert.CertificateException("pubkey pin mismatch");
-                }
-                @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
-            }};
-            SSLContext ctx = SSLContext.getInstance("TLS");
-            ctx.init(null, tms, new java.security.SecureRandom());
-            return ctx.getSocketFactory();
-        } catch (Throwable t) {
-            Log.w(TAG, "pinFactory: " + t.getMessage());
-            return null; // 回退系统默认
         }
     }
 

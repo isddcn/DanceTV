@@ -1947,7 +1947,7 @@ public class MainActivity extends Activity {
         clear();
         navBar(Page.C);
         // 用户定稿(12-02 22:43)：进玩家档案页【强制校验】桥接连的是不是首页填的 IP。
-        // 关键：不能只看 isConnected()——服务被系统重启后可能连着旧电视(192.168.31.155)，
+        // 关键：不能只看 isConnected()——服务被系统重启后可能连着旧电视(192.0.2.1)，
         // 那时"已连接"为真但连错设备，点同步只会拉到旧电视那一张 isdd。
         // 只要当前连接目标 != 首页 IP，就无条件用首页 IP 重连（哪怕当前显示已连接）。
         String homeIp = getSharedPreferences(PREF, MODE_PRIVATE).getString(KEY_IP, "");

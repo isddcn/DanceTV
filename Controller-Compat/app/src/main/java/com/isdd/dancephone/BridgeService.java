@@ -190,7 +190,7 @@ public final class BridgeService extends Service implements SensorHub.ImuCb, Mot
         String ip = intent.getStringExtra(EXTRA_IP);
         mode = intent.getStringExtra(EXTRA_MODE);
         // 用户定稿(12-02 22:43)：桥梁服务【只认手机APP首页保存的 IP】。
-        // 曾在此硬编码旧电视 192.168.31.155 兜底：服务被系统重启(START_STICKY)或 intent 丢 IP 时
+        // 曾在此硬编码旧电视 192.0.2.1 兜底：服务被系统重启(START_STICKY)或 intent 丢 IP 时
         // 会连回旧电视（那台只有 isdd），导致点同步永远只拉到一张卡。彻底删掉该默认值。
         String homeIp = getSharedPreferences("dancephone", MODE_PRIVATE).getString("tv_ip", "");
         // intent 里的 IP 只有在与首页一致时才用；否则一律以首页为准，

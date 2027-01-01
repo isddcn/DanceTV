@@ -268,14 +268,14 @@ public final class MotionController {
         if (ad <= Math.min(380L, durationMs * 90 / 100)) return "C";
         return "D";
     }
-    /** 权重×10：完美A=10(1.0)、很棒B=8(0.8)、不错C=5(0.5)、还行D=0(不加分)、失误E=-5(扣分)、黄金G=20(双倍A)。 */
+    /** 权重×10：完美A=10(1.0)、很棒B=8(0.8)、不错C=5(0.5)、还行D=0(不加分)、失误X/E=0、黄金G=20(双倍A)。 */
     public static int points(String g) {
         if ("Y".equals(g)) return 20; // 黄金动作 G：双倍A（2.0 权重）
         if ("A".equals(g)) return 10;
         if ("B".equals(g)) return 8;
         if ("C".equals(g)) return 5;
         if ("D".equals(g)) return 0;
-        if ("X".equals(g) || "E".equals(g)) return -5; // 漏挥/失误扣分：半个C
+        if ("X".equals(g) || "E".equals(g)) return 0; // 失误只丢失本次得分
         return 0;
     }
     /** 中文评级显示名。 */

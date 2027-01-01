@@ -27,7 +27,7 @@ import java.util.Locale;
 final class WebDavSource {
     private WebDavSource() {}
 
-    private static final int WINDOW = 128 * 1024;   // 随机读窗口
+    private static final int WINDOW = 4 * 1024 * 1024;   // 随机读窗口
     private static final int TIMEOUT = 20000;
 
     /** WebDAV 上列出的一个条目。 */
@@ -63,15 +63,39 @@ final class WebDavSource {
             return "Basic " + Base64.encodeToString(cred.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
         }
 
-        private HttpURLConnection open(String url, String method) throws IOException {
-            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-            c.setRequestMethod(method);
-            c.setConnectTimeout(TIMEOUT);
-            c.setReadTimeout(TIMEOUT);
-            c.setInstanceFollowRedirects(true);
-            c.setRequestProperty("Authorization", authHeader());
-            c.setRequestProperty("User-Agent", "DanceTV-WebDAV/1.0");
-            return c;
+        String baiduAgent = "";
+        private final android.util.LruCache<String,okhttp3.HttpUrl> direct = new android.util.LruCache<>(32);
+        private static boolean baidu(String h){
+            return h.equals("baidupcs.com") || h.endsWith(".baidupcs.com") || h.equals("pan.baidu.com") || h.endsWith(".pan.baidu.com");
+        }
+        private okhttp3.Response get(String url,String range) throws IOException {
+            okhttp3.HttpUrl root=okhttp3.HttpUrl.parse(base), origin=okhttp3.HttpUrl.parse(url);
+            if(root==null||origin==null)throw new IOException("WebDAV 地址错误");
+            for(int attempt=0;attempt<2;attempt++){
+                okhttp3.HttpUrl target=attempt==0?direct.get(url):null;
+                if(target==null)target=origin;
+                try{
+                    for(int hop=0;hop<8;hop++){
+                        boolean same=root.host().equals(target.host())&&root.port()==target.port()&&root.scheme().equals(target.scheme());
+                        String ua=!origin.equals(target)&&baidu(target.host())&&!baiduAgent.isEmpty()?baiduAgent:"DanceTV-WebDAV/1.0";
+                        okhttp3.Request.Builder b=new okhttp3.Request.Builder().url(target).get().header("User-Agent",ua).header("Accept-Encoding","identity");
+                        if(same)b.header("Authorization",authHeader());
+                        if(range!=null)b.header("Range",range);
+                        okhttp3.Response res=DAV.newCall(b.build()).execute();
+                        if(res.isRedirect()){
+                            String loc=res.header("Location");res.close();
+                            okhttp3.HttpUrl next=loc==null?null:target.resolve(loc);
+                            if(next==null)throw new IOException("WebDAV 无效跳转");
+                            target=next;continue;
+                        }
+                        if(res.isSuccessful()&&!origin.equals(target))direct.put(url,target);
+                        if(!res.isSuccessful()&&attempt==0&&(!origin.equals(target)||res.code()>=500)){res.close();break;}
+                        return res;
+                    }
+                }catch(IOException e){if(attempt==1)throw e;}
+                direct.remove(url);
+            }
+            throw new IOException("WebDAV 跳转次数过多");
         }
 
         /** 把 WebDAV 返回的 href 解析成可访问的绝对 URL。 */
@@ -154,6 +178,29 @@ final class WebDavSource {
             return out;
         }
 
+        /** 读取根目录下相对路径的小文件字节（GET），用于 list/song_index.json、封面等。 */
+        byte[] readSmall(String rel) throws IOException {
+            String relPath = rel == null ? "" : rel;
+            while (relPath.startsWith("/")) relPath = relPath.substring(1);
+            String u = base + "/" + relPath;
+            boolean index=relPath.equals("list/song_index.json");
+            for(int attempt=0;;attempt++){
+                try(okhttp3.Response res=get(u,null)){
+                    if(index&&res.code()==404)return null;
+                    if(res.code()!=200)throw new IOException("WebDAV GET "+relPath+" → "+res.code());
+                    byte[] data=res.body().bytes();
+                    if(index)try{
+                        org.json.JSONObject obj=new org.json.JSONObject(new String(data,StandardCharsets.UTF_8));
+                        if(obj.optInt("version")<1||obj.getJSONArray("songs").length()==0)throw new IOException("曲库索引无歌曲");
+                    }catch(org.json.JSONException bad){throw new IOException("曲库索引不完整",bad);}
+                    return data;
+                }catch(IOException e){
+                    if(!index||attempt>=1)throw e;
+                    direct.remove(u);
+                }
+            }
+        }
+
         /** 检查连通性（PROPFIND 根目录是否成功）。 */
         void test() throws IOException {
             try (okhttp3.Response ignored = propfind(base)) { /* 仅检查状态，扫描时再读取目录 */ }
@@ -174,53 +221,38 @@ final class WebDavSource {
         RandomAccess(Config cfg, String url) throws IOException {
             this.cfg = cfg;
             this.url = url;
-            HttpURLConnection c = cfg.open(url, "GET");
-            c.setRequestProperty("Range", "bytes=0-0");
-            int code = c.getResponseCode();
-            if (code == 206) {
-                String cr = c.getHeaderField("Content-Range"); // bytes 0-0/TOTAL
-                long total = -1;
-                if (cr != null) {
-                    int slash = cr.lastIndexOf('/');
-                    if (slash > 0) {
-                        try { total = Long.parseLong(cr.substring(slash + 1).trim()); } catch (Exception ignored) {}
-                    }
-                }
-                if (total < 0) {
-                    long cl = c.getHeaderFieldLong("Content-Length", -1L);
-                    // 单字节响应里 Content-Length=1，不能当总长
-                    if (cl > 1) total = cl;
-                }
-                if (total < 0) {
-                    c.disconnect();
-                    throw new IOException("WebDAV 未返回文件总长度");
-                }
-                this.size = total;
-                // 复用已取回的首字节填窗口
-                byte[] first = new byte[16];
-                int n = c.getInputStream().read(first);
-                if (n > 0) { System.arraycopy(first, 0, win, 0, n); winStart = 0; winLen = n; }
-                try { c.getInputStream().close(); } catch (Exception ignored) {}
-                c.disconnect();
-            } else if (code == 200) {
-                // 服务端忽略 Range：整文件落地后随机读
-                long total = c.getHeaderFieldLong("Content-Length", -1L);
-                local = File.createTempFile("jdtv_webdav_", ".bin", cfg.cacheDir != null ? cfg.cacheDir : new File("/sdcard"));
-                FileOutputStream fos = new FileOutputStream(local);
-                InputStream in = c.getInputStream();
-                byte[] buf = new byte[64 * 1024];
-                long read = 0;
-                int k;
-                while ((k = in.read(buf)) > 0) { fos.write(buf, 0, k); read += k; }
-                fos.close();
-                try { in.close(); } catch (Exception ignored) {}
-                c.disconnect();
-                this.size = total > 0 ? total : read;
-                raf = new java.io.RandomAccessFile(local, "r");
-            } else {
-                c.disconnect();
-                throw new IOException("WebDAV GET " + code);
+            try(okhttp3.Response res=cfg.get(url,"bytes=0-"+(WINDOW-1))){
+                if(res.code()==206){
+                    String cr=res.header("Content-Range");
+                    if(cr==null||!cr.startsWith("bytes 0-"))throw new IOException("无效的 WebDAV 文件长度");
+                    try{size=Long.parseLong(cr.substring(cr.lastIndexOf('/')+1));}catch(NumberFormatException e){throw new IOException("无效文件长度",e);}
+                    fill(res,0);
+                }else if(res.code()==200){
+                    local=File.createTempFile("jdtv_webdav_",".bin",cfg.cacheDir);
+                    try{
+                        try(FileOutputStream fos=new FileOutputStream(local)){
+                            InputStream in=res.body().byteStream();byte[] buf=new byte[65536];int n;
+                            while((n=in.read(buf))!=-1)fos.write(buf,0,n);
+                        }
+                        size=local.length();
+                        raf=new java.io.RandomAccessFile(local,"r");
+                    }catch(IOException e){local.delete();throw e;}
+                }else throw new IOException("WebDAV GET "+res.code());
             }
+        }
+
+        private void fill(okhttp3.Response res,long start)throws IOException{
+            String cr=res.header("Content-Range");
+            if(res.code()!=206||cr==null||!cr.startsWith("bytes "+start+"-")||!cr.endsWith("/"+size))throw new IOException("WebDAV 分段响应错误 "+res.code());
+            winStart=-1;winLen=0;
+            InputStream in=res.body().byteStream();
+            while(winLen<WINDOW){
+                int n=in.read(win,winLen,WINDOW-winLen);
+                if(n<0)break;
+                winLen+=n;
+            }
+            if(winLen==0)throw new EOFException("WebDAV 分段为空");
+            winStart=start;
         }
 
         synchronized int readAt(long position, byte[] buffer, int offset, int requested) throws IOException {
@@ -236,25 +268,7 @@ final class WebDavSource {
             if (position < winStart || position >= winStart + winLen) {
                 long start = position;
                 long end = Math.min(size - 1, start + WINDOW - 1);
-                HttpURLConnection c = cfg.open(url, "GET");
-                c.setRequestProperty("Range", "bytes=" + start + "-" + end);
-                int code = c.getResponseCode();
-                if (code != 206) {
-                    c.disconnect();
-                    throw new IOException("WebDAV Range 失败 " + code);
-                }
-                InputStream in = c.getInputStream();
-                int off = 0;
-                while (off < WINDOW) {
-                    int n = in.read(win, off, WINDOW - off);
-                    if (n <= 0) break;
-                    off += n;
-                }
-                try { in.close(); } catch (Exception ignored) {}
-                c.disconnect();
-                winStart = start;
-                winLen = off;
-                if (off == 0) throw new IOException("WebDAV Range 返回空数据");
+                try(okhttp3.Response res=cfg.get(url,"bytes="+start+"-"+end)){fill(res,start);}
             }
             int inWin = (int) (position - winStart);
             int avail = winLen - inWin;

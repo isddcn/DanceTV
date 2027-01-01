@@ -380,9 +380,9 @@ public final class SongAdminServer {
         for (int i = 0; i < sn.length; i++)
             b.append("<span class='chip s' data-g='sw' data-v='" + i + "' onclick='toggleChip(this)'>" + sn[i] + "</span>");
         b.append("</div>");
-        b.append("<button class='ghost' onclick='document.getElementById(\"file\").click()'>上传 ipk（可多选）</button>");
+        b.append("<button class='ghost' onclick='document.getElementById(\"file\").click()'>上传 IPK、DTV、JDTV（可多选）</button>");
         b.append("<span id='prog' style='color:#c0392b;font-weight:600'></span>");
-        b.append("<input type='file' id='file' accept='.ipk,.jdtv' multiple style='display:none' onchange='upload()'>");
+        b.append("<input type='file' id='file' accept='.ipk,.dtv,.jdtv' multiple style='display:none' onchange='upload()'>");
         b.append("</div></header><div class='grid' id='grid'></div>");
         b.append("<div id='mask' onclick='if(event.target===this)closeDlg()'><div id='dlg'></div></div>");
         b.append("<div id='toast'></div><script>");

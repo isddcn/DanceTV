@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <group android:translateX="64" android:translateY="54">
+        <path android:fillColor="#15152E" android:strokeColor="#FFFFFF" android:strokeWidth="2.2"
+            android:pathData="M5,0 H21 Q26,0 26,5 V38 Q26,43 21,43 H5 Q0,43 0,38 V5 Q0,0 5,0 Z" />
+        <path android:strokeColor="#FFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round"
+            android:pathData="M10.5,4 H15.5 M9,39 H17" />
+        <group android:translateX="3.8" android:translateY="7">
+            <path android:fillColor="#42CBFF" android:pathData="M2,0 H6 Q8,0 8,2 V6 Q8,8 6,8 H2 Q0,8 0,6 V2 Q0,0 2,0 Z" />
+        </group>
+        <group android:translateX="14.2" android:translateY="7">
+            <path android:fillColor="#FF6086" android:pathData="M2,0 H6 Q8,0 8,2 V6 Q8,8 6,8 H2 Q0,8 0,6 V2 Q0,0 2,0 Z" />
+        </group>
+        <group android:translateX="3.8" android:translateY="17">
+            <path android:fillColor="#FFD251" android:pathData="M2,0 H6 Q8,0 8,2 V6 Q8,8 6,8 H2 Q0,8 0,6 V2 Q0,0 2,0 Z" />
+        </group>
+        <group android:translateX="14.2" android:translateY="17">
+            <path android:fillColor="#46E6AB" android:pathData="M2,0 H6 Q8,0 8,2 V6 Q8,8 6,8 H2 Q0,8 0,6 V2 Q0,0 2,0 Z" />
+        </group>
+        <group android:translateX="3.8" android:translateY="27">
+            <path android:fillColor="#AC89FF" android:pathData="M2,0 H6 Q8,0 8,2 V6 Q8,8 6,8 H2 Q0,8 0,6 V2 Q0,0 2,0 Z" />
+        </group>
+        <group android:translateX="14.2" android:translateY="27">
+            <path android:fillColor="#FF9346" android:pathData="M2,0 H6 Q8,0 8,2 V6 Q8,8 6,8 H2 Q0,8 0,6 V2 Q0,0 2,0 Z" />
+        </group>
+    </group>
+</vector>

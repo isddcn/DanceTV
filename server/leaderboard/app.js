@@ -1,0 +1,33 @@
+const $=s=>document.querySelector(s), result=$('#results'), msg=$('#message'), period=$('#period');
+let kind='songs', songs=[], requestNumber=0, homeTitle='歌曲榜';
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const num=n=>Number(n||0).toLocaleString('zh-CN');
+function stars(score){score=Number(score);let n=score<4000?1:score<6000?2:score<8000?3:score<10000?4:5;let color=score>=12000?'pink':score>=11000?'blue':'gold';return `<span class="stars ${color}">${'★'.repeat(n)}</span>`}
+async function get(params){const r=await fetch('?action=data&'+new URLSearchParams(params),{cache:'no-store'});const j=await r.json();if(!r.ok)throw Error(j.error||'加载失败');return j}
+const scoreDateFormat=new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'});
+function scoreDate(seconds){
+ const epoch=Number(seconds);
+ if(!Number.isSafeInteger(epoch)||epoch<=0||epoch>8640000000000)return '';
+ const parts=Object.fromEntries(scoreDateFormat.formatToParts(new Date(epoch*1000)).map(({type,value})=>[type,value]));
+ return parts.year+'-'+parts.month+'-'+parts.day;
+}
+function person(p){const date=scoreDate(p.created);const name=String(p.nickname||'玩家'),uid=String(p.bilibili_uid||'');const badge=/^[1-9]\d{0,19}$/.test(uid)?`<button type="button" class="bili-badge" data-bili-uid="${esc(uid)}" data-bili-name="${esc(name)}" title="访问 ${esc(name)} 的B站主页" aria-label="访问 ${esc(name)} 的B站主页">bilibili</button>`:'';return `<span class="person">${p.avatar?`<img class="avatar" src="${esc(p.avatar)}" alt="">`:'<span class="avatar">♪</span>'}<span class="person-details"><span class="person-name"><b>${esc(name)}</b>${badge}</span><small>${esc(p.region||'地区未知')}${date?' · <time datetime="'+date+'">'+date+'</time>':''}</small></span></span>`}
+
+function rankRow(p,i,pk=false){return `<div class="rank-row reveal"><span class="rank ${i<3?'top':''}">${String(i+1).padStart(2,'0')}</span>${person(p)}<div class="numbers"><b>${pk?`${num(p.wins)} 胜`:num(p.total_score||p.score)}</b><small>${pk?`${num(p.matches)} 场 · 胜率 ${num(p.win_rate)}% · 总分 ${num(p.total_score)}`:(p.song_count?`${num(p.song_count)} 首歌曲`:stars(p.score))}</small></div></div>`}
+function rows(entries,pk=false){return `<div class="ranking">${entries.map((p,i)=>rankRow(p,i,pk)).join('')}</div>`}
+function songCard(s,i){return `<div role="button" tabindex="0" class="song-card reveal ${i<3?'featured':''}" data-index="${i}"><img src="${esc(s.cover)}" alt="" loading="lazy"><span class="shade"></span><span class="badge">${String(i+1).padStart(2,'0')}</span><span class="card-content"><strong>${esc(s.title)}</strong><small>${esc(s.artist)}</small><span class="card-bottom">${person(s.player)}<span class="score"><b>${num(s.player.score)}</b>${stars(s.player.score)}</span></span></span></div>`}
+function showLoading(){msg.textContent='';if(kind==='songs'){result.className='song-grid';result.innerHTML=Array.from({length:7},(_,i)=>`<div class="skeleton-card ${i<3?'featured':''}" aria-hidden="true"></div>`).join('')}else{result.className='list-wrap';result.innerHTML=`<div class="ranking">${'<div class="skeleton-row" aria-hidden="true"></div>'.repeat(6)}</div>`}}
+function appendBatches(container,entries,render,seq){let offset=0;function next(){if(seq!==requestNumber)return;const end=Math.min(offset+12,entries.length);let html='';for(let i=offset;i<end;i++)html+=render(entries[i],i);container.insertAdjacentHTML('beforeend',html);offset=end;if(offset<entries.length)requestAnimationFrame(next)}next()}
+async function load(){const seq=++requestNumber;showLoading();$('#board-title').textContent=({songs:homeTitle,players:'玩家榜',pk:'PK 榜'})[kind];try{const data=await get({kind,period:period.value});if(seq!==requestNumber)return;const entries=data.entries||[];msg.textContent=entries.length?'': '这个周期还没有成绩，来留下第一份记录吧。';if(kind==='songs'){songs=entries;result.className='song-grid';result.innerHTML='';appendBatches(result,entries,songCard,seq)}else{const pk=kind==='pk';result.className='list-wrap';result.innerHTML='<div class="ranking"></div>';appendBatches(result.firstElementChild,entries,(p,i)=>rankRow(p,i,pk),seq)}}catch(e){if(seq===requestNumber){result.innerHTML='';msg.textContent=e.message}}}
+async function showSong(s){const d=$('#song-dialog');$('#song-title').textContent=s.title;$('#song-entries').innerHTML='<p class="hint">正在加载…</p>';d.showModal();try{const data=await get({kind:'song',id:s.id,period:period.value});$('#song-entries').innerHTML=data.entries.length?rows(data.entries):'<p class="hint">暂无成绩</p>'}catch(e){$('#song-entries').textContent=e.message}}
+document.querySelectorAll('.tab').forEach(b=>b.addEventListener('click',()=>{kind=b.dataset.kind;document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x===b));load()}));
+period.addEventListener('change',load);result.addEventListener('click',e=>{const b=e.target.closest('[data-index]');if(b)showSong(songs[Number(b.dataset.index)])});result.addEventListener('keydown',e=>{const b=e.target.closest('[data-index]');if(b&&e.target===b&&(e.key==='Enter'||e.key===' ')){e.preventDefault();showSong(songs[Number(b.dataset.index)])}});$('#close-dialog').addEventListener('click',()=>$('#song-dialog').close());
+showLoading();
+(async()=>{try{const o=await get({kind:'options'});const items=[['week','周榜'],['month','月榜'],['quarter','季度榜'],['year','年度榜'],['all','总榜'],...(o.events||[]).map(e=>['event:'+e.id,e.name])];period.innerHTML=items.map(([v,n])=>`<option value="${esc(v)}">${esc(n)}</option>`).join('');period.value=o.period;if(!period.value)period.value='month';homeTitle=o.title||'歌曲榜';load()}catch(e){result.innerHTML='';msg.textContent='暂时无法连接榜单，请稍后再试。'}})();
+
+document.addEventListener('error',e=>{if(e.target instanceof HTMLImageElement && !e.target.dataset.fallback){e.target.dataset.fallback='1';e.target.src='placeholder.svg'}},true);
+
+document.addEventListener('load',e=>{if(e.target instanceof HTMLImageElement)e.target.classList.add('image-loaded')},true);
+
+document.addEventListener('click',e=>{const badge=e.target.closest('.bili-badge');if(!badge)return;e.preventDefault();e.stopPropagation();const uid=badge.dataset.biliUid;if(!/^[1-9]\d{0,19}$/.test(uid||''))return;$('#bili-message').textContent='即将在新窗口跳转到玩家 '+badge.dataset.biliName+' 的 B 站主页。';$('#bili-open').href='https://space.bilibili.com/'+encodeURIComponent(uid);$('#bili-dialog').showModal()},true);
+$('#bili-cancel').addEventListener('click',()=>$('#bili-dialog').close());$('#bili-open').addEventListener('click',()=>$('#bili-dialog').close());$('#bili-dialog').addEventListener('click',e=>{if(e.target===$('#bili-dialog'))$('#bili-dialog').close()});

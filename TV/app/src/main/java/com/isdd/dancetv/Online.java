@@ -18,6 +18,13 @@ final class Online {
     static volatile boolean enabled, allowed;
     static synchronized void init(Context c) {
         prefs = c.getSharedPreferences("online", 0);
+        if (!BuildConfig.PUBLIC_EDITION) {
+            base=BuildConfig.PRESET_API;key=BuildConfig.PRESET_KEY;
+            relay=BuildConfig.PRESET_RELAY;page=BuildConfig.PRESET_PAGE;
+            enabled=prefs.getBoolean("enabled",!relay.isEmpty());
+            allowed=prefs.getBoolean("allowed",true);
+            return;
+        }
         base = prefs.getString("api", BuildConfig.PRESET_API);
         relay = prefs.getString("relay", BuildConfig.PRESET_RELAY);
         page = prefs.getString("page", BuildConfig.PRESET_PAGE);

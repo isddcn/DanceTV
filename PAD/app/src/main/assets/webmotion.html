@@ -328,7 +328,7 @@ if(window.visualViewport)window.visualViewport.addEventListener('resize',setView
   });
   renderCode();
   var preCode=new URLSearchParams(location.search).get('code');
-  if(preCode){code=preCode.replace(/\D/g,'').slice(0,6);renderCode();}
+  if(preCode && /^[0-9]{6}$/.test(preCode)){code=preCode;renderCode();connect();}
 })();
 </script>
 </body>
