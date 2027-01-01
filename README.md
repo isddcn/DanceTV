@@ -2,6 +2,8 @@
 
 [简体中文](README.md) · [繁體中文](docs/zh-Hant.md) · [English](docs/en.md) · [日本語](docs/ja.md) · [한국어](docs/ko.md) · [Español](docs/es.md)
 
+[完整中文指南 · 19 章 / 76 个问答](docs/README.md)
+
 [APK · TV 1.0015 / DanceTV Mobile 1.0034 / Classic 0.1007.2 / Controller Compat 0.1003.32](https://github.com/isddcn/DanceTV/releases/latest)
 
 1. 在电视上安装 TV 版，手机或平板安装移动版。将自己的歌曲放入 songs，将主题解压到同级 skin。在文件设置中选择包含这两个目录的根目录，支持本地、SMB 和 WebDAV。

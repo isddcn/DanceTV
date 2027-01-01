@@ -124,11 +124,11 @@ pre{font:clamp(12px,3.35vw,15px)/1.65 monospace;overflow:auto;white-space:pre-wr
 <a href="#s16"><span class="number">16</span>常见问题 Q&A</a>
 <a href="#s17"><span class="number">17</span>故障反馈及安全说明</a>
 </nav></div>
-<div id="guides"><section class="card searchable" id="s01"><h2 class="section-title">01. 选择适合你的玩法</h2>
+<div id="guides"><section class="card searchable" id="s01"><h2 class="section-title">01. 选择适合你的玩法</h2><p>公开版可直接使用本地曲库。联网服务地址需自行配置，部署步骤见 <a href="https://github.com/isddcn/DanceTV/tree/main/server">服务端指南</a>。</p>
 
 <p>选一首歌，跟着屏幕里的舞者跳。第一次玩，先确定在哪台设备上运行游戏，再决定怎么把动作传给它。</p>
 <h3>按你的设备选择玩法</h3>
-<ul><li><b>有安卓电视或盒子</b>　安装 TV 版。想马上试跳，用手机扫首页的<a href="#s11">畅快连二维码</a>。也可以用<a href="#s09">移动版连接大屏</a>。</li>
+<ul><li><b>有安卓电视或盒子</b>　安装 TV 版。已配置并开启畅快连时，用手机扫首页的<a href="#s11">畅快连二维码</a>。也可以用<a href="#s09">移动版连接大屏</a>。</li>
 <li><b>只有安卓平板</b>　安装移动版，使用平板模式。可直接用本机前置摄像头，也可以让手机连进来。</li>
 <li><b>只有安卓手机和可投屏的大屏</b>　手机安装移动版，选择<a href="#cast">独立投屏</a>。游戏在手机上运行，外屏显示舞台。</li></ul>
 <div class="notice">用本地曲库跟跳不必搭建服务器。游戏安装包不包含歌曲。</div>
@@ -142,7 +142,7 @@ pre{font:clamp(12px,3.35vw,15px)/1.65 monospace;overflow:auto;white-space:pre-wr
 </section>
 <section class="card searchable" id="s03"><h2 class="section-title">03. 选择正确的客户端</h2>
 
-<p><a class="download" href="https://github.com/isddcn/DanceTV/releases/latest" target="_blank" rel="noopener noreferrer">打开 公开版下载页 →</a></p>
+<p><a class="download" href="https://github.com/isddcn/DanceTV/releases/latest" target="_blank" rel="noopener noreferrer">打开 GitHub Releases 下载页 →</a></p>
 <div class="device"><strong>TV 版 · Android 6.0 起</strong>安卓电视、电视盒子使用。请选择 .dtv 格式的歌曲包。</div>
 <div class="device"><strong>舞动TV移动版 · Android 8.0 起</strong>手机、平板共用一个安装包。手机模式可投屏或控制其他主机，平板模式可在本机选歌、游玩。移动版支持 .dtv、.ipk 和 .jdtv 歌曲包。蓝牙体感手柄接入需要 Android 12 或更高版本。</div>
 <div class="device"><strong>经典版 · Android 4.4 起</strong>老电视可尝试此版。以下文件扫描、摄像头和投屏步骤以当前 TV 版、移动版为准。</div>
@@ -270,7 +270,7 @@ pre{font:clamp(12px,3.35vw,15px)/1.65 monospace;overflow:auto;white-space:pre-wr
 <li>试按方向键并检查体感数据，选角时确认自己的名牌。跳舞时拿手柄，手机留在旁边保持连接。</li></ol>
 <p>低版本平板可以通过符合要求的安卓手机中转。普通遥控器能移动焦点，也不代表它能传输体感数据。</p>
 </section>
-<section class="card searchable" id="s11"><h2 class="section-title">11. 畅快连网页体感</h2>
+<section class="card searchable" id="s11"><h2 class="section-title">11. 畅快连网页体感</h2><p>先部署网页控制器和中继服务，再在「设置 → 联机功能」中配置对应接口。未部署时，可使用移动版在局域网内连接主机。</p>
 
 <p>手机免装客户端，扫码就能用右手拿手机跟跳。苹果手机也可使用支持运动传感器的浏览器。</p>
 <ol><li>大屏进入「设置 → 联机功能」，打开「畅快连」。等号码出现，返回首页。</li>
@@ -338,7 +338,7 @@ pre{font:clamp(12px,3.35vw,15px)/1.65 monospace;overflow:auto;white-space:pre-wr
 <p>首页可查看运动记录。热量为估算值，填写身高、体重等资料有助于估算。没有心率设备也能使用运动模式。</p>
 <h3>接入心率广播</h3><p>在手环或手表上开启蓝牙心率广播，再到移动版「心率广播」连接。平板模式入口在「设置 → 体感心率」。确认数值持续更新。能在手表上看心率，不一定支持对外广播。</p>
 </section>
-<section class="card searchable" id="s15"><h2 class="section-title">15. 排行榜、在线 PK 与房间</h2>
+<section class="card searchable" id="s15"><h2 class="section-title">15. 排行榜、在线 PK 与房间</h2><p>请在「设置 → 联机功能」中填写自己部署的成绩和对战接口。一起玩的设备应连接同一套服务。</p>
 
 <h3>查看打榜成绩</h3><p>点击首页榜单，选择本周、本月、本季、本年或总榜。看单曲成绩时核对歌曲版本、玩家昵称和打榜日期。<a href="#rank">本地有成绩但榜上找不到？</a></p>
 <h3>在线 PK</h3><p>进入歌曲的选角页，选好名牌后，先选择 PK 再开始。按页面提示发起或加入对战，等待其他玩家准备。</p>
