@@ -6,6 +6,8 @@
 
 [完整使用指南](docs/README.md) · [服务端部署](server/) · [多语言皮肤](skin/) · [全部版本](https://github.com/isddcn/DanceTV/releases/latest)
 
+▶ [在 YouTube 观看英文宣传片 · 1 分钟](https://youtu.be/pPTEuQqd_JU)
+
 ![DanceTV](docs/media/dancetv.jpg)
 
 ## 选择安装包

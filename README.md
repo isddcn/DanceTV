@@ -6,6 +6,8 @@ An open-source dance game for Android TVs, phones and tablets. Play with up to s
 
 [Player guide](docs/en.md) · [Host a server](server/) · [Language packs](skin/) · [All releases](https://github.com/isddcn/DanceTV/releases/latest)
 
+▶ [Watch the official trailer on YouTube · 1 min](https://youtu.be/pPTEuQqd_JU)
+
 ![DanceTV](docs/media/dancetv.jpg)
 
 ## Choose your APK
