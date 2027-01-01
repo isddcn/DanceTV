@@ -15,7 +15,7 @@
 | 设备 | 下载 APK | 歌曲格式 |
 |---|---|---|
 | Android TV / TV Box · Android 6+ | [DanceTV TV 1.0015](https://github.com/isddcn/DanceTV/releases/download/v1.0015/DanceTV-TV-GitHub-1.0015.apk) | .dtv |
-| 手机 / 平板 · Android 8+ | [DanceTV Mobile 1.0034](https://github.com/isddcn/DanceTV/releases/download/v1.0015/DanceTV-Mobile-GitHub-1.0034.apk) | .dtv · .ipk · .jdtv |
+| 手机 / 平板 · Android 8+ | [DanceTV Mobile 1.0034](https://github.com/isddcn/DanceTV/releases/download/v1.0015/DanceTV-Mobile-GitHub-1.0034.apk) | .dtv · .ipk  |
 
 老设备请在发布页选择经典版或兼容手机体感版。安装包不含歌曲。
 
