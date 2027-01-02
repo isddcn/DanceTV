@@ -23,7 +23,7 @@ Clear space to reach in all directions. Use a wrist strap for handheld play. Cha
 | APK | Minimum Android | Use |
 | --- | --- | --- |
 | TV | 6.0 | Televisions and boxes with .dtv songs |
-| Mobile | 8.0 | Phones and tablets with .dtv, .ipk or .jdtv songs |
+| Mobile | 8.0 | Phones and tablets with .dtv or .ipk songs |
 | Classic | 4.4 | Older TVs |
 | Controller Compat | 4.0 | Older phones as motion controllers |
 
@@ -298,7 +298,7 @@ Copy complete packages to songs and refresh.
 
 #### Which formats are supported?
 
-TV uses DTV. Mobile reads DTV, IPK and JDTV.
+TV uses DTV. Mobile reads DTV and IPK.
 
 For TV, [convert supported local IPKs to DTV](../Converter/).
 
@@ -356,7 +356,7 @@ Android 12 or newer on the bridge.
 
 Menu input may work without the motion data required for scoring.
 
-#### Can I use a Switch or Wii controller?
+#### Can I use other brands of motion controllers?
 
 Compatibility varies. Check that the app actually receives motion samples from your model.
 
